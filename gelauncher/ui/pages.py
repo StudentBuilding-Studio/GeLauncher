@@ -2016,16 +2016,11 @@ class SettingsPage(Page):
             "https://cnb.cool/studentbuilding-studio/GeLauncher",
             _cnb_repo_control,
         )
-        import os as _os
-        import sys
         from pathlib import Path as _Path
+        from gelauncher.core import updater as _updater
 
-        if "__compiled__" in globals():
-            program = _Path(_os.environ.get("NUITKA_ONEFILE_BINARY") or sys.argv[0]).resolve()
-        elif getattr(sys, "frozen", False):
-            program = _Path(sys.executable)
-        else:
-            program = _Path.cwd()
+        _exe, _mode = _updater.current_executable()
+        program = _exe if _exe is not None else _Path.cwd()
         self._row(
             about_card.body,
             "程序位置",

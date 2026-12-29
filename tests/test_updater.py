@@ -754,3 +754,27 @@ def test_config_update_fields_compat_and_serialization(tmp_path: Path, monkeypat
     assert data["auto_check_update"] is False
     assert data["skipped_update_version"] == "0.2.0"
     assert config_module.config_dir() == tmp_path / "cfg"
+
+
+def test_current_executable_detects_nuitka_compiled_without_env(tmp_path: Path, monkeypatch):
+    outer = tmp_path / "GeLauncher-0.1.5.exe"
+    outer.write_bytes(b"MZ")
+    cache_dir = tmp_path / "cache" / "0.1.5"
+    cache_dir.mkdir(parents=True)
+    inner = cache_dir / "GeLauncher.exe"
+    inner.write_bytes(b"MZ")
+
+    monkeypatch.delenv("NUITKA_ONEFILE_BINARY", raising=False)
+    monkeypatch.setattr(updater.sys, "frozen", False, raising=False)
+    monkeypatch.setattr(updater.sys, "argv", [str(outer)])
+    monkeypatch.setattr(updater.sys, "executable", str(inner))
+    fake_compiled = SimpleNamespace(containing_dir=str(tmp_path))
+    monkeypatch.setattr(updater, "_nuitka_compiled_info", lambda: fake_compiled)
+
+    path, mode = updater.current_executable()
+    assert mode == "nuitka-onefile"
+    assert path == outer.resolve()
+    can_update, resolved, resolved_mode = updater.can_self_update()
+    assert can_update is True
+    assert resolved == outer.resolve()
+    assert resolved_mode == "nuitka-onefile"

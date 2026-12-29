@@ -22,12 +22,12 @@ from gelauncher.ui import pages as ui_pages
 pytest.importorskip("customtkinter")
 
 
-def _update_info(version: str = "9.9.9") -> UpdateInfo:
+def _update_info(version: str = "9.9.9", *, notes: str = "修复若干问题\n新增自动更新") -> UpdateInfo:
     return UpdateInfo(
         version=version,
         tag=f"v{version}",
         title=f"GeLauncher {version}",
-        notes="修复若干问题\n新增自动更新",
+        notes=notes,
         published_at="2025-02-01T00:00:00Z",
         asset_name=f"GeLauncher-{version}.exe",
         download_url=f"https://example.invalid/GeLauncher-{version}.exe",
@@ -215,7 +215,7 @@ def test_skipped_version_does_not_open_dialog(app, monkeypatch):
 def test_update_dialog_source_mode_offers_download_page(app):
     from gelauncher.ui.update_dialog import UpdateDialog
 
-    info = _update_info()
+    info = _update_info(notes="## 新版本 0.2.0\n\n- 修复 `abc` 问题\n- **重点**优化")
     dialog = UpdateDialog(
         app.root,
         app,
@@ -227,8 +227,15 @@ def test_update_dialog_source_mode_offers_download_page(app):
         assert str(dialog.title()) == f"发现新版本 {info.version}"
         assert str(dialog.open_page_button.cget("text")) == "打开下载页"
         assert "源码或目录版运行" in dialog.status_var.get()
-        assert "该版本未附带更新说明" not in dialog.notes_text.get("1.0", "end")
-        assert info.notes in dialog.notes_text.get("1.0", "end")
+        rendered = dialog.notes_text.get("1.0", "end")
+        assert "该版本未附带更新说明" not in rendered
+        assert "新版本 0.2.0" in rendered
+        assert "##" not in rendered
+        assert "`" not in rendered
+        assert "**" not in rendered
+        assert "• 修复 abc 问题" in rendered
+        # 平时隐藏进度条，不显示带蓝点的空条
+        assert dialog.progress_bar.winfo_manager() == ""
     finally:
         dialog.destroy()
 
@@ -249,6 +256,7 @@ def test_update_dialog_self_update_skip_persists_version(app, tmp_path: Path):
         assert str(dialog.update_button.cget("text")) == "立即更新"
         assert str(dialog.skip_button.cget("text")) == "跳过此版本"
         assert str(dialog.later_button.cget("text")) == "稍后提醒"
+        assert dialog.progress_bar.winfo_manager() == ""
         dialog._skip_version()
     finally:
         if not dialog._destroyed:

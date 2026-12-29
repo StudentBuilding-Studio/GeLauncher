@@ -102,8 +102,12 @@ def cmd_versions(args: argparse.Namespace, config: Config) -> int:
 def cmd_doctor(args: argparse.Namespace, config: Config) -> int:
     layout = _make_layout(args, config)
     env = current_env()
+    from .core import updater as _updater
+
+    _exe_path, _run_mode = _updater.current_executable()
     print("== Ge 启动器体检 ==")
     print(f"版本      : {__version__}")
+    print(f"运行形态  : {_run_mode} ({_exe_path or 'source'})")
     print(f"Python    : {sys.version.split()[0]}")
     print(f"配置      : {config_path_hint()}")
     print(f"游戏目录  : {layout.root}  {'存在' if layout.root.is_dir() else '不存在'}")

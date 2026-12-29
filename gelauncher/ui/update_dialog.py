@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import tkinter as tk
 import webbrowser
@@ -117,7 +118,8 @@ class UpdateDialog(Dialog):
         )
         self._notes_scrollbar.grid(row=0, column=1, sticky="ns", padx=(6, 0))
         self.notes_text.configure(yscrollcommand=self._notes_scrollbar.set)
-        self.notes_text.insert("1.0", info.notes or "该版本未附带更新说明。")
+        self._configure_notes_tags()
+        self._render_notes(info.notes or "该版本未附带更新说明。")
         self.notes_text.configure(state="disabled")
 
         progress_area = ctk.CTkFrame(body, fg_color="transparent")
@@ -127,6 +129,7 @@ class UpdateDialog(Dialog):
         self.progress_bar = ctk.CTkProgressBar(progress_area, mode="determinate")
         self.progress_bar.set(0)
         self.progress_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self.progress_bar.grid_remove()
         self.progress = self.progress_bar
 
         self.status_var = tk.StringVar(value="")
@@ -202,7 +205,61 @@ class UpdateDialog(Dialog):
         self._sync_native_theme()
         self.after(120, self._grab_self)
 
-    # ------------------------------------------------------------------ 主题
+    # ------------------------------------------------------------------ 主题与排版
+
+    def _configure_notes_tags(self) -> None:
+        self.notes_text.tag_configure(
+            "h1", font=("Microsoft YaHei UI", 12, "bold"), spacing3=4
+        )
+        self.notes_text.tag_configure(
+            "h2", font=("Microsoft YaHei UI", 11, "bold"), spacing1=4, spacing3=2
+        )
+        self.notes_text.tag_configure(
+            "h3", font=("Microsoft YaHei UI", 10, "bold"), spacing1=4, spacing3=2
+        )
+        self.notes_text.tag_configure(
+            "bold", font=("Microsoft YaHei UI", 10, "bold")
+        )
+        self.notes_text.tag_configure(
+            "code", font=("Consolas", 10)
+        )
+
+    def _insert_inline_formatted(self, line: str, base_tags: tuple[str, ...] = ()) -> None:
+        """去掉常见 Markdown 行内符号（反引号、加粗、链接）并套用简洁样式。"""
+        cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
+        pattern = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`)")
+        pos = 0
+        for match in pattern.finditer(cleaned):
+            if match.start() > pos:
+                self.notes_text.insert("end", cleaned[pos : match.start()], base_tags)
+            token = match.group(0)
+            if token.startswith("**") and token.endswith("**"):
+                self.notes_text.insert("end", token[2:-2], (*base_tags, "bold"))
+            elif token.startswith("`") and token.endswith("`"):
+                self.notes_text.insert("end", token[1:-1], (*base_tags, "code"))
+            pos = match.end()
+        if pos < len(cleaned):
+            self.notes_text.insert("end", cleaned[pos:], base_tags)
+
+    def _render_notes(self, raw: str) -> None:
+        lines = str(raw or "").splitlines()
+        for idx, raw_line in enumerate(lines):
+            stripped = raw_line.strip()
+            if idx > 0:
+                self.notes_text.insert("end", "\n")
+            if not stripped:
+                continue
+            heading = re.match(r"^(#{1,3})\s+(.*)$", stripped)
+            if heading:
+                level = len(heading.group(1))
+                self._insert_inline_formatted(heading.group(2).strip(), (f"h{level}",))
+                continue
+            bullet = re.match(r"^[-*]\s+(.*)$", stripped)
+            if bullet:
+                self.notes_text.insert("end", "• ")
+                self._insert_inline_formatted(bullet.group(1))
+                continue
+            self._insert_inline_formatted(raw_line)
 
     def _sync_native_theme(self) -> None:
         if self._destroyed:
@@ -210,6 +267,7 @@ class UpdateDialog(Dialog):
         try:
             bg = theme.color(theme.CARD)
             fg = theme.color(theme.TEXT)
+            code_bg = "#2b303a" if theme.dark() else "#eef1f5"
             self._notes_frame.configure(bg=bg)
             self.notes_text.configure(
                 bg=bg,
@@ -218,6 +276,7 @@ class UpdateDialog(Dialog):
                 selectforeground="#ffffff",
                 insertbackground=fg,
             )
+            self.notes_text.tag_configure("code", background=code_bg, foreground=fg)
         except tk.TclError:
             pass
 
@@ -297,6 +356,11 @@ class UpdateDialog(Dialog):
     def _restore_buttons(self) -> None:
         self._downloading = False
         self._cancel_token = None
+        try:
+            self.progress_bar.set(0)
+            self.progress_bar.grid_remove()
+        except tk.TclError:
+            pass
         if not self._can_self_update:
             return
         try:
@@ -317,9 +381,10 @@ class UpdateDialog(Dialog):
         try:
             self.update_button.configure(state="disabled", text="下载中…")
             self.later_button.configure(text="取消下载")
+            self.progress_bar.set(0)
+            self.progress_bar.grid()
         except tk.TclError:
             pass
-        self.progress_bar.set(0)
         self.status_var.set("正在下载新版本…")
 
         info = self.info

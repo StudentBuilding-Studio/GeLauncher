@@ -580,12 +580,57 @@ def download_update(
 # ------------------------------------------------------------------ 运行形态 / 目录
 
 
+def _nuitka_compiled_info():
+    """查找 Nuitka 编译期注入的 __compiled__ 对象。"""
+    for mod_name in (__name__, "gelauncher", "__main__"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "__compiled__"):
+            return getattr(mod, "__compiled__")
+    return globals().get("__compiled__")
+
+
 def current_executable() -> tuple[Path | None, str]:
     onefile = os.environ.get("NUITKA_ONEFILE_BINARY", "").strip()
     if onefile:
         path = Path(onefile)
         if path.is_file():
             return path.resolve(), "nuitka-onefile"
+
+    compiled = _nuitka_compiled_info()
+    if compiled is not None:
+        candidate: Path | None = None
+        argv0 = str(sys.argv[0] or "").strip() if sys.argv else ""
+        if argv0:
+            raw_path = Path(argv0)
+            if raw_path.is_file():
+                candidate = raw_path.resolve()
+            else:
+                cdir = getattr(compiled, "containing_dir", None)
+                if cdir:
+                    alt = Path(str(cdir)) / raw_path.name
+                    if alt.is_file():
+                        candidate = alt.resolve()
+        if candidate is None:
+            exe = Path(sys.executable)
+            if exe.is_file():
+                candidate = exe.resolve()
+        if candidate is not None and candidate.suffix.lower() == ".exe":
+            is_onefile = bool(getattr(compiled, "onefile", False))
+            if not is_onefile:
+                try:
+                    sys_exe = Path(sys.executable).resolve()
+                    if sys_exe.parent != candidate.parent:
+                        is_onefile = True
+                except OSError:
+                    pass
+            if is_onefile:
+                return candidate, "nuitka-onefile"
+            if (candidate.parent / "_internal").is_dir() or any(
+                candidate.parent.glob("python3*.dll")
+            ):
+                return candidate, "frozen-dir"
+            return candidate, "nuitka-onefile"
+
     if getattr(sys, "frozen", False):
         exe = Path(sys.executable).resolve()
         if (exe.parent / "_internal").is_dir():

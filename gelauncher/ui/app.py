@@ -62,8 +62,10 @@ class LauncherApp:
         self.messages: queue.Queue[tuple] = queue.Queue()
         self.app_logger = AppLogger(app_log_path())
         self.app_log_window: LogWindow | None = None
+        _exe_path, _run_mode = updater.current_executable()
         self.log_app(
-            f"启动 Ge 启动器 {__version__}：配置目录={config_dir()}，"
+            f"启动 Ge 启动器 {__version__}：运行形态={_run_mode}，"
+            f"程序路径={_exe_path or '源码'}，配置目录={config_dir()}，"
             f"游戏目录={self.layout.root}，下载源={config.download_source}，"
             f"外观={config.appearance}"
         )
