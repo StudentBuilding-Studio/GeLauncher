@@ -5,6 +5,7 @@
 .tmp/
 .pytest-tmp/
 .test-minecraft/
+packs/
 __pycache__/
 *.py[cod]
 .pytest_cache/

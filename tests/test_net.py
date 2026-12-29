@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import email.message
+import hashlib
 import threading
 import time
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -145,3 +148,92 @@ def test_proxy_for_honors_env_and_no_proxy(monkeypatch):
     monkeypatch.setenv("NO_PROXY", "example.com")
     assert net._proxy_for("https", "example.com") is None
     assert net._proxy_for("https", "localhost") is None
+
+
+def test_bmclapi_rewrites_modrinth_cdn():
+    assert (
+        BMCLAPI.rewrite("https://cdn.modrinth.com/data/abc/mod.jar")
+        == "https://mod.mcimirror.top/data/abc/mod.jar"
+    )
+
+
+def test_verify_sha512_pass_and_fail(tmp_path):
+    path = tmp_path / "file.bin"
+    data = b"verify-sha512-content"
+    path.write_bytes(data)
+    digest = hashlib.sha512(data).hexdigest()
+
+    assert net.verify(path, None, len(data), digest) is True
+    assert net.verify(path, None, None, digest.upper()) is True
+    assert net.verify(path, None, None, "0" * 128) is False
+    assert net.verify(path, None, len(data) + 1, digest) is False
+
+
+def _http_error(code: int, retry_after: str | None) -> urllib.error.HTTPError:
+    headers = email.message.Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError(
+        "https://example.invalid/resource",
+        code,
+        "status",
+        headers,
+        None,
+    )
+
+
+def test_retry_delay_honors_429_retry_after_and_clamps():
+    assert net._retry_delay(_http_error(429, "5"), 0) == 5.0
+    assert net._retry_delay(_http_error(429, "0.1"), 2) == 0.5
+    assert net._retry_delay(_http_error(429, "999"), 0) == 15.0
+    # 没有 / 非法 Retry-After 时回落到指数退避，同样收到 15 秒上限
+    assert net._retry_delay(_http_error(429, None), 0) == 2.0
+    assert net._retry_delay(_http_error(429, "not-a-number"), 10) == 15.0
+    # 非 429 维持原来的退避曲线
+    assert net._retry_delay(_http_error(500, "5"), 0) == 0.5
+
+
+def test_download_immediately_cancelled_when_should_stop_true(tmp_path):
+    from gelauncher.core.cancel import Cancelled
+
+    fetched: list[str] = []
+
+    def fail_open(url, *args, **kwargs):
+        fetched.append(url)
+        raise AssertionError("should_stop=True 时不应该发请求")
+
+    original_open = net._open
+    net._open = fail_open
+    try:
+        fetcher = Fetcher(sources=(OFFICIAL,), retries=1, timeout=1)
+        job = net.DownloadJob(
+            urls=["https://example.invalid/should-not-download.bin"],
+            destination=tmp_path / "should-not-download.bin",
+        )
+        with pytest.raises(Cancelled):
+            fetcher.download(job, should_stop=lambda: True)
+    finally:
+        net._open = original_open
+    assert fetched == []
+    assert not (tmp_path / "should-not-download.bin").exists()
+
+
+def test_download_all_deduplicates_same_destination(tmp_path):
+    target = tmp_path / "shared.bin"
+    calls: list[str] = []
+
+    class CountingFetcher(Fetcher):
+        def download(self, job, should_stop=None):
+            calls.append(job.label)
+            job.destination.parent.mkdir(parents=True, exist_ok=True)
+            job.destination.write_bytes(b"ok")
+            return net.DownloadReport(downloaded=1, bytes_written=2)
+
+    fetcher = CountingFetcher(sources=(OFFICIAL,), threads=4)
+    jobs = [
+        net.DownloadJob(urls=["https://example.invalid/a"], destination=target, label="a"),
+        net.DownloadJob(urls=["https://example.invalid/b"], destination=target, label="b"),
+    ]
+    report = fetcher.download_all(jobs)
+    assert report.ok
+    assert calls == ["a"]

@@ -23,7 +23,10 @@ ICON_SIZE = 32
 def _packaging_dir() -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(sys._MEIPASS)
-    return Path(__file__).resolve().parents[2] / "packaging"
+    base = Path(__file__).resolve().parents[2]
+    if (base / "packaging").is_dir():
+        return base / "packaging"
+    return base
 
 
 def _icon_image(target_px: int) -> tk.PhotoImage | None:
@@ -41,12 +44,12 @@ def _icon_image(target_px: int) -> tk.PhotoImage | None:
 
 class TitleBar(ctk.CTkFrame):
     def __init__(self, master, *, title: str, on_close) -> None:
-        self._bg = theme.color(theme.BG)
+        self._bg = theme.color(theme.TITLEBAR)
         super().__init__(
             master,
             height=HEIGHT,
             corner_radius=0,
-            fg_color=self._bg,
+            fg_color=theme.TITLEBAR,
         )
         self._on_close = on_close
         self._drag_offset: tuple[int, int, int, int] | None = None
@@ -108,7 +111,7 @@ class TitleBar(ctk.CTkFrame):
             )
             button.grid(row=0, column=index, sticky="e")
             self._buttons[name] = button
-        self._buttons["close"].configure(hover_color="#c42b1c", text_color="#ffffff")
+        self._buttons["close"].configure(hover_color="#c42b1c", text_color=theme.TEXT)
 
         for widget in (self, icon, self._title):
             widget.bind("<ButtonPress-1>", self._start_drag, add="+")
@@ -129,9 +132,9 @@ class TitleBar(ctk.CTkFrame):
             pass
 
     def _apply_theme(self) -> None:
-        self._bg = theme.color(theme.BG)
+        self._bg = theme.color(theme.TITLEBAR)
         try:
-            self.configure(fg_color=self._bg)
+            self.configure(fg_color=theme.TITLEBAR)
             try:
                 self._icon_label.configure(bg=self._bg)
             except tk.TclError:

@@ -266,14 +266,22 @@ def prepare(options: LaunchOptions) -> LaunchPlan:
             raise LaunchError(f"解压 natives 失败：{exc}") from exc
 
     # ---- Java ----
+    from .java import java_major_compatible
+
+    required_java = version.required_java_version()
     try:
-        java = find_java(version.java_version, options.java_path)
+        java = find_java(required_java, options.java_path)
     except JavaError as exc:
         raise LaunchError(str(exc)) from exc
-    if version.java_version and java.major < version.java_version:
-        warnings.append(
-            f"这个版本建议 Java {version.java_version}，当前是 Java {java.major}，可能起不来"
-        )
+    if required_java and not java_major_compatible(required_java, java.major):
+        if required_java <= 8:
+            warnings.append(
+                f"这个版本需要 Java 8（更高版本不兼容），当前是 Java {java.major}，可能起不来"
+            )
+        else:
+            warnings.append(
+                f"这个版本建议 Java {required_java}，当前是 Java {java.major}，可能起不来"
+            )
 
     # ---- 占位符 ----
     classpath_text = os.pathsep.join(str(path.resolve()) for path in classpath)

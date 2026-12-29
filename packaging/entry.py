@@ -8,6 +8,8 @@ import sys
 from gelauncher.cli import main
 
 if __name__ == "__main__":
+    if "--apply-update" in sys.argv[1:]:
+        sys.exit(main())
     if len(sys.argv) == 1:
         sys.argv.append("ui")
     sys.exit(main())

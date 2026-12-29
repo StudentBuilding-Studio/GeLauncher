@@ -25,15 +25,18 @@ ACCENT_HOVER = "#1d4ed8"
 DANGER = "#dc2626"
 DANGER_HOVER = "#b91c1c"
 
-BG = ("#ebebeb", "#111315")
-CARD = ("#ffffff", "#1f2124")
+TITLEBAR = ("#e4e7ec", "#1c1f24")
+SIDEBAR = ("#eceff3", "#16181c")
+SURFACE = SIDEBAR
+BG = ("#f4f6f8", "#111315")
+CARD = ("#ffffff", "#1f2228")
 TEXT = ("#1a1a1a", "#f2f2f2")
 MUTED = ("#6b7280", "#9aa4b2")
-BORDER = ("#d8dde4", "#3a3f46")
+BORDER = ("#d8dde4", "#323740")
 
-ROW_BG = ("#ffffff", "#26292e")
-ROW_ALT = ("#fbfcfe", "#22252a")
-ROW_HOVER = ("#f1f5f9", "#32363d")
+ROW_BG = ("#f8fafc", "#262a31")
+ROW_ALT = ("#f3f6fa", "#22262c")
+ROW_HOVER = ("#eaf0f6", "#313640")
 ROW_SELECTED = ("#dbeafe", "#1e3a5f")
 
 _current_mode = MODE_SYSTEM
@@ -60,6 +63,7 @@ def _icon_path() -> str | None:
         candidates.append(Path(sys._MEIPASS) / "GeLauncher.ico")
     repo = Path(__file__).resolve().parents[2]
     candidates.append(repo / "packaging" / "GeLauncher.ico")
+    candidates.append(repo / "GeLauncher.ico")
     for item in candidates:
         if item.is_file():
             return str(item)
@@ -134,10 +138,9 @@ def set_mode(mode: str) -> None:
         ctk.set_appearance_mode(_current_mode)
 
     def _refresh() -> None:
-        if _ttk_root is not None:
-            _apply_ttk_style()
+        if _ui_root is not None:
             try:
-                _ttk_root.update_idletasks()
+                sync_tree(_ui_root)
             except Exception:  # noqa: BLE001
                 pass
         for callback in list(_listeners):
@@ -145,20 +148,151 @@ def set_mode(mode: str) -> None:
                 callback()
             except Exception:  # noqa: BLE001 - 单个界面出错不影响其它
                 pass
+        if _ttk_root is not None:
+            _apply_ttk_style()
+            try:
+                _ttk_root.update_idletasks()
+            except Exception:  # noqa: BLE001
+                pass
 
+    # 先同步刷一遍全部控件树与监听者，再在空闲/120ms 后补刷，
+    # 应对 CTk 与 darkdetect 的异步外观模式切换。
+    _refresh()
     if _ui_root is not None:
-        # CTk 的 get_appearance_mode() 在 set 之后要等它自己的回调跑完才准；
-        # 切到"跟随系统"时尤其慢（darkdetect 还要再探测一次）。
-        # 这里分几个时间点重复通知监听者，让自绘控件（标题栏、列表、滚动条）
-        # 能在 CTk 真正切换完成后重新取色，不会停在旧主题的半截状态。
         try:
             _ui_root.after_idle(_refresh)
-            for delay in (60, 200, 500, 900):
-                _ui_root.after(delay, _refresh)
-            return
+            _ui_root.after(120, _refresh)
         except Exception:  # noqa: BLE001
             pass
-    _refresh()
+
+
+def tag_surface(widget, bg_token, *, fg_token=None) -> None:
+    """给原生 tk 控件标记语义表面色，并立即按当前主题应用到 bg/fg。"""
+    try:
+        widget._theme_bg_token = bg_token
+        if fg_token is not None:
+            widget._theme_fg_token = fg_token
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        options = {"bg": color(bg_token)}
+        if fg_token is not None:
+            options["fg"] = color(fg_token)
+        widget.configure(**options)
+    except Exception:  # noqa: BLE001
+        try:
+            widget.configure(bg=color(bg_token))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _is_color_pair(value) -> bool:
+    return (
+        isinstance(value, (tuple, list))
+        and len(value) == 2
+        and all(isinstance(item, str) and item != "transparent" for item in value)
+    )
+
+
+def bind_bg_token(widget, bg_token) -> None:
+    """递归修复 CTk 控件从原生 tk 容器缓存下来的单色 bg_color。"""
+    if widget is None:
+        return
+    is_ctk_widget = ctk is not None and isinstance(widget, ctk.CTkBaseClass)
+    if is_ctk_widget:
+        try:
+            current_bg = getattr(widget, "_bg_color", None)
+            parent = getattr(widget, "master", None)
+            parent_is_native = parent is not None and not isinstance(
+                parent, ctk.CTkBaseClass
+            )
+            if (
+                isinstance(current_bg, str)
+                and current_bg != "transparent"
+            ) or (current_bg == "transparent" and parent_is_native):
+                widget.configure(bg_color=bg_token)
+        except Exception:  # noqa: BLE001
+            pass
+        child_bg = bg_token
+        if isinstance(widget, ctk.CTkFrame):
+            fg = getattr(widget, "_fg_color", None)
+            if _is_color_pair(fg):
+                child_bg = fg
+        try:
+            children = widget.winfo_children()
+        except Exception:  # noqa: BLE001
+            return
+        for child in children:
+            bind_bg_token(child, child_bg)
+        return
+    try:
+        children = widget.winfo_children()
+    except Exception:  # noqa: BLE001
+        return
+    for child in children:
+        bind_bg_token(child, bg_token)
+
+
+def sync_tree(root) -> None:
+    """递归刷新整棵控件树（含 grid_remove 隐藏的页面）的主题色。"""
+    if root is None:
+        return
+
+    def _walk(widget, inherited_bg):
+        if getattr(widget, "_theme_fixed_bg", False):
+            return
+        is_ctk_widget = ctk is not None and isinstance(widget, ctk.CTkBaseClass)
+        bg_token = getattr(widget, "_theme_bg_token", None)
+        if bg_token is not None and not is_ctk_widget:
+            try:
+                options = {"bg": color(bg_token)}
+                fg_token = getattr(widget, "_theme_fg_token", None)
+                if fg_token is not None:
+                    options["fg"] = color(fg_token)
+                widget.configure(**options)
+            except Exception:  # noqa: BLE001
+                pass
+            inherited_bg = bg_token
+        elif is_ctk_widget:
+            try:
+                current_bg = getattr(widget, "_bg_color", None)
+                if _is_color_pair(inherited_bg) and isinstance(current_bg, str):
+                    widget.configure(bg_color=inherited_bg)
+            except Exception:  # noqa: BLE001
+                pass
+            if isinstance(widget, ctk.CTkFrame):
+                try:
+                    fg = getattr(widget, "_fg_color", None)
+                    if _is_color_pair(fg):
+                        inherited_bg = fg
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            children = widget.winfo_children()
+        except Exception:  # noqa: BLE001
+            return
+        for child in children:
+            _walk(child, inherited_bg)
+
+    try:
+        _walk(root, None)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from gelauncher.ui import winframe
+
+        winframe.sync_window_theme(
+            root, color(TITLEBAR), color(BORDER), dark()
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def register_root(root) -> None:
+    """登记主窗口引用，确保 set_mode / sync_tree 始终能遍历整棵控件树。"""
+    global _ui_root
+    if root is not None:
+        _ui_root = root
 
 
 def set_initial(mode: str) -> None:

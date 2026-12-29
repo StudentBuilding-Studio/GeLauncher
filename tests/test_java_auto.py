@@ -66,6 +66,48 @@ def test_java_major_compatible():
     assert java.java_major_compatible(17, 21)
     assert java.java_major_compatible(None, 25)
 
+
+def test_choose_java_enforces_java8_even_when_java25_preferred(monkeypatch):
+    table = {
+        "C:/jdk8/java.exe": _runtime("C:/jdk8/java.exe", "1.8.0_432"),
+        "C:/jdk25/java.exe": _runtime("C:/jdk25/java.exe", "25.0.1"),
+    }
+    monkeypatch.setattr(java, "probe_java_cached", lambda p: table.get(str(p)))
+
+    # 要求 Java 8 时，即使全局默认是 Java 25 也必须挑 Java 8
+    runtime, ok = java.choose_java(
+        8,
+        ["C:/jdk25/java.exe", "C:/jdk8/java.exe"],
+        preferred="C:/jdk25/java.exe",
+    )
+    assert ok and runtime is not None and runtime.major == 8
+
+    # 没有 Java 8 时不能把 Java 25 判成满足要求
+    runtime2, ok2 = java.choose_java(8, ["C:/jdk25/java.exe"])
+    assert not ok2 and runtime2 is not None and runtime2.major == 25
+
+
+def test_version_required_java_version_legacy_and_launchwrapper():
+    from gelauncher.core.models import VersionJson
+
+    v164_forge = VersionJson(
+        id="1.6.4",
+        main_class="net.minecraft.launchwrapper.Launch",
+        java_version=None,
+    )
+    assert v164_forge.required_java_version() == 8
+
+    v164_vanilla = VersionJson(
+        id="1.6.4",
+        main_class="net.minecraft.client.main.Main",
+        minecraft_arguments="--username ${auth_player_name}",
+        java_version=None,
+    )
+    assert v164_vanilla.required_java_version() == 8
+
+    v121 = VersionJson(id="1.21.4", java_version=21)
+    assert v121.required_java_version() == 21
+
 def test_install_java_checks_sha256(tmp_path, monkeypatch):
     import hashlib
     import io

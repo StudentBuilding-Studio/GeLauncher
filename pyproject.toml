@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gelauncher"
-version = "0.1.0"
+version = "0.1.5"
 description = "Ge 启动器：只给几个朋友用的极简 Minecraft 启动器"
 readme = "README.md"
 requires-python = ">=3.11"

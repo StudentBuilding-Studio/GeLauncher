@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import inspect
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable
@@ -42,16 +43,34 @@ class InstanceExistsError(InstallError):
 #: Windows 下不能出现在文件夹名里的字符
 _INSTANCE_FORBIDDEN = set('<>:"/\\|?*')
 
+#: Windows 保留设备名
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def is_windows_reserved_name(segment: str) -> bool:
+    """判断路径片段是否是 Windows 保留设备名（含带扩展名/后缀的写法）。"""
+    stem = (segment or "").split(".", 1)[0].upper()
+    return stem in _WINDOWS_RESERVED_NAMES
+
 
 def validate_instance_name(name: str) -> str:
     """实例名就是文件夹名：不能为空、不能带路径分隔符、不能有 Windows 保留字符。"""
-    text = (name or "").strip()
+    raw = name or ""
+    if any(ord(ch) < 32 for ch in raw):
+        raise InstallError("实例名不能包含控制字符")
+    text = raw.strip()
     if not text:
         raise InstallError("实例名不能为空")
     if text in (".", "..") or set(text) & _INSTANCE_FORBIDDEN:
         raise InstallError(f"实例名「{text}」里有不能用的字符")
     if text.endswith(".") or text.endswith(" "):
         raise InstallError("实例名结尾不能是点或空格")
+    if is_windows_reserved_name(text):
+        raise InstallError(f"实例名「{text}」是 Windows 保留设备名")
     return text
 
 
@@ -80,17 +99,34 @@ def manifest_url(sources: Iterable[Source] | None = None) -> str:
     return MANIFEST_URL
 
 
-def fetch_manifest(fetcher: Fetcher) -> dict:
-    raw = fetcher.get_bytes(MANIFEST_URL, label="version_manifest_v2.json", ttl=600)
+def fetch_manifest(
+    fetcher: Fetcher, *, ttl: float = 600, allow_stale: bool = True
+) -> dict:
+    getter = getattr(fetcher, "get_bytes_with_meta", None)
+    if callable(getter):
+        raw, _stale = getter(
+            MANIFEST_URL,
+            label="version_manifest_v2.json",
+            ttl=ttl,
+            allow_stale=allow_stale,
+        )
+    else:
+        raw = fetcher.get_bytes(MANIFEST_URL, label="version_manifest_v2.json", ttl=ttl)
     try:
         return json.loads(raw.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise InstallError(f"version_manifest 不是合法 JSON：{exc}") from exc
 
 
-def remote_versions(fetcher: Fetcher, kind: str | None = None) -> list[RemoteVersion]:
+def remote_versions(
+    fetcher: Fetcher,
+    kind: str | None = None,
+    *,
+    ttl: float = 600,
+    allow_stale: bool = True,
+) -> list[RemoteVersion]:
     """从官方 manifest 里列出可选版本；``kind`` 可过滤 release / snapshot。"""
-    data = fetch_manifest(fetcher)
+    data = fetch_manifest(fetcher, ttl=ttl, allow_stale=allow_stale)
     result = []
     for entry in data.get("versions", []):
         if kind and entry.get("type") != kind:
@@ -132,6 +168,25 @@ def ensure_launcher_profiles(layout: GameLayout) -> None:
 def _notify(hook: ProgressHook | None, stage: str, done: int, total: int, message: str) -> None:
     if hook is not None:
         hook(stage, done, total, message)
+
+
+def _raise_if_cancelled(cancel) -> None:
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+
+
+def _download_job(fetcher: Fetcher, job: DownloadJob, cancel) -> DownloadReport:
+    should_stop = cancel.cancelled if cancel is not None else None
+    try:
+        parameters = inspect.signature(fetcher.download).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    accepts = "should_stop" in parameters or any(
+        item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+    )
+    if accepts:
+        return fetcher.download(job, should_stop=should_stop)
+    return fetcher.download(job)
 
 
 def _library_jobs(
@@ -176,10 +231,15 @@ def _asset_jobs(layout: GameLayout, asset_index_id: str) -> list[DownloadJob]:
     if not isinstance(objects, dict):
         raise InstallError(f"资源索引格式不对（没有 objects）：{index_path}")
     jobs = []
+    seen_hashes: set[str] = set()
     for name, meta in objects.items():
         digest = meta.get("hash")
         if not isinstance(digest, str):
             raise InstallError(f"资源索引条目缺少 hash：{name}")
+        key = digest.lower()
+        if key in seen_hashes:
+            continue
+        seen_hashes.add(key)
         jobs.append(
             DownloadJob(
                 urls=[f"{ASSETS_BASE}/{digest[:2]}/{digest}"],
@@ -209,11 +269,7 @@ def install_version(
     实例名 = ``versions/<实例>/`` 的文件夹名，默认和版本号相同。
     同名实例已经存在时抛 ``InstanceExistsError``（不再覆盖，和 HMCL 一样）。
     """
-    def _check() -> None:
-        if cancel is not None:
-            cancel.raise_if_cancelled()
-
-    _check()
+    _raise_if_cancelled(cancel)
     instance = validate_instance_name(instance_name or version_id)
     if layout.instance_exists(instance) or layout.version_dir(instance).exists():
         raise InstanceExistsError(f"实例「{instance}」已经存在")
@@ -236,16 +292,18 @@ def install_version(
     ensure_launcher_profiles(layout)
 
     # ---- 版本 JSON ----
-    _check()
+    _raise_if_cancelled(cancel)
     _notify(progress, "version", 0, 1, f"下载 {version_id} 的版本 JSON…")
     version_json_path = layout.version_json_path(instance)
-    result = fetcher.download(
+    result = _download_job(
+        fetcher,
         DownloadJob(
             urls=[remote.url],
             destination=version_json_path,
             sha1=remote.sha1,
             label=f"{instance}.json",
-        )
+        ),
+        cancel,
     )
     report.downloads.merge(result)
     if not version_json_path.is_file():
@@ -268,21 +326,24 @@ def install_version(
     if client is None or not client.url:
         report.messages.append("版本 JSON 里没有 downloads.client，跳过客户端 jar")
     else:
-        _check()
+        _raise_if_cancelled(cancel)
         _notify(progress, "client", 0, 1, "下载客户端 jar…")
-        result = fetcher.download(
+        result = _download_job(
+            fetcher,
             DownloadJob(
                 urls=[client.url],
                 destination=layout.version_jar_path(jar_id),
                 sha1=client.sha1,
                 size=client.size,
                 label=f"{jar_id}.jar",
-            )
+            ),
+            cancel,
         )
         report.downloads.merge(result)
 
     # ---- 库 ----
     jobs = _library_jobs(layout, version, env)
+    _raise_if_cancelled(cancel)
     _notify(progress, "libraries", 0, len(jobs), f"下载 {len(jobs)} 个库…")
     done = 0
 
@@ -299,19 +360,22 @@ def install_version(
     # ---- 资源 ----
     if version.asset_index is not None:
         index = version.asset_index
-        _check()
+        _raise_if_cancelled(cancel)
         _notify(progress, "assets_index", 0, 1, f"下载资源索引 {index.id}…")
-        result = fetcher.download(
+        result = _download_job(
+            fetcher,
             DownloadJob(
                 urls=[index.url] if index.url else [],
                 destination=layout.asset_index_path(index.id),
                 sha1=index.sha1,
                 size=index.size,
                 label=f"indexes/{index.id}.json",
-            )
+            ),
+            cancel,
         )
         report.downloads.merge(result)
         if with_assets and layout.asset_index_path(index.id).is_file():
+            _raise_if_cancelled(cancel)
             jobs = _asset_jobs(layout, index.id)
             total = len(jobs)
             _notify(progress, "assets", 0, total, f"下载 {total} 个资源文件…（这一步最慢）")
@@ -338,19 +402,23 @@ def install_version(
     # ---- 日志配置 ----
     if version.logging is not None and version.logging.file.url:
         log_file = version.logging.file
-        _check()
+        _raise_if_cancelled(cancel)
         _notify(progress, "logging", 0, 1, "下载日志配置…")
         report.downloads.merge(
-            fetcher.download(
+            _download_job(
+                fetcher,
                 DownloadJob(
                     urls=[log_file.url],
                     destination=layout.log_config_path(log_file.id),
                     sha1=log_file.sha1,
                     size=log_file.size,
                     label=f"log_configs/{log_file.id}",
-                )
+                ),
+                cancel,
             )
         )
+
+    _raise_if_cancelled(cancel)
 
     _notify(
         progress,

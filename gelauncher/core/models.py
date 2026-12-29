@@ -38,6 +38,27 @@ def _optional_int(mapping: Mapping[str, Any], key: str) -> int | None:
     return value
 
 
+def infer_java_major(mc_version: str | None) -> int | None:
+    """按 MC 版本号推导所需 Java 主版本（用于未标注 javaVersion 的老版 JSON）。"""
+    import re
+
+    text = str(mc_version or "").strip()
+    if not text:
+        return None
+    match = re.match(r"^1\.(\d+)(?:\.(\d+))?", text)
+    if match:
+        minor = int(match.group(1))
+        patch = int(match.group(2) or 0)
+        if minor <= 16:
+            return 8
+        if minor == 17:
+            return 16
+        if minor <= 19 or (minor == 20 and patch <= 4):
+            return 17
+        return 21
+    return None
+
+
 def _as_mapping(value: Any, ctx: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise VersionJsonError(f"{ctx}: 期望一个对象，实际是 {type(value).__name__}")
@@ -427,6 +448,22 @@ class VersionJson:
 
     def library_names(self) -> Iterable[str]:
         return (lib.name for lib in self.libraries)
+
+    def required_java_version(self) -> int | None:
+        """返回该版本实际要求的 Java 主版本（兼容未写 javaVersion 的老版本与 LaunchWrapper）。"""
+        main = (self.main_class or "").lower()
+        if "launchwrapper" in main:
+            # LaunchWrapper 强依赖 Java 8 的 URLClassLoader，Java 9+ 必抛 ClassCastException
+            return 8
+        if self.java_version is not None:
+            return self.java_version
+        if self.minecraft_arguments:
+            return 8
+        for candidate in (self.client_version, self.inherits_from, self.id):
+            inferred = infer_java_major(candidate)
+            if inferred is not None:
+                return inferred
+        return None
 
     def describe(self) -> str:
         """一行摘要，CLI/日志里用。"""

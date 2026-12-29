@@ -9,17 +9,34 @@ from . import theme
 
 
 class Scrollbar(tk.Canvas):
-    def __init__(self, master: tk.Misc, *, command, orientation: str = "vertical") -> None:
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        command,
+        orientation: str = "vertical",
+        fixed_bg: str | None = None,
+        surface_token=None,
+    ) -> None:
         self._vertical = orientation == "vertical"
+        self._fixed_bg = fixed_bg
+        self._surface_token = surface_token or theme.BG
+        initial_bg = (
+            fixed_bg if fixed_bg is not None else theme.color(self._surface_token)
+        )
         super().__init__(
             master,
             width=12 if self._vertical else 12,
             height=12 if self._vertical else 12,
-            bg=theme.bg(),
+            bg=initial_bg,
             highlightthickness=0,
             bd=0,
             cursor="arrow",
         )
+        if fixed_bg is not None:
+            self._theme_fixed_bg = True
+        else:
+            theme.tag_surface(self, self._surface_token)
         self._command = command
         self._first = 0.0
         self._last = 1.0
@@ -49,10 +66,11 @@ class Scrollbar(tk.Canvas):
         self._draw_job = self.after(30, self._draw)
 
     def _on_theme(self) -> None:
-        try:
-            self.configure(bg=theme.bg())
-        except tk.TclError:
-            return
+        if self._fixed_bg is None:
+            try:
+                self.configure(bg=theme.color(self._surface_token))
+            except tk.TclError:
+                return
         self._schedule()
 
     def destroy(self) -> None:

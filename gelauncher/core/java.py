@@ -101,13 +101,18 @@ def _candidate_paths():
     if which:
         yield from emit(Path(which))
 
-    # 官方启动器下载的 runtime
+    # 官方启动器下载的 runtime 与 GeLauncher 自己管理的 Java
     appdata = os.environ.get("APPDATA")
     if appdata:
         runtime_root = Path(appdata) / ".minecraft" / "runtime"
         if runtime_root.is_dir():
             for entry in runtime_root.glob("*/*/bin/java.exe"):
                 yield from emit(entry)
+        managed_root = Path(appdata) / "GeLauncher" / "java"
+        if managed_root.is_dir():
+            for pattern in ("*/*/bin/java.exe", "*/bin/java.exe"):
+                for entry in managed_root.glob(pattern):
+                    yield from emit(entry)
 
     # 常见安装位置（只扫一层目录，别做全盘搜索）
     roots = [
@@ -164,7 +169,9 @@ def find_java(
         )
     if required_major is None:
         return candidates[0]
-    enough = [item for item in candidates if item.major >= required_major]
+    enough = [
+        item for item in candidates if java_major_compatible(required_major, item.major)
+    ]
     if enough:
         return min(enough, key=lambda item: item.major)
     return candidates[0]
@@ -233,7 +240,7 @@ def choose_java(
         return (None, False)
 
     def _satisfies(runtime: JavaRuntime) -> bool:
-        return required_major is None or runtime.major >= required_major
+        return java_major_compatible(required_major, runtime.major)
 
     if preferred_runtime is not None and _satisfies(preferred_runtime):
         return (preferred_runtime, True)
@@ -244,7 +251,7 @@ def choose_java(
         others = runtimes
     if required_major is None:
         return (preferred_runtime or runtimes[0], True)
-    enough = [item for item in others if item.major >= required_major]
+    enough = [item for item in others if _satisfies(item)]
     if enough:
         return (min(enough, key=lambda item: item.major), True)
     if preferred_runtime is not None:

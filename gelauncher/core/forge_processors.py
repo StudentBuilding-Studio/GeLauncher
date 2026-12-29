@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -217,27 +218,34 @@ def _parse_literal(
 def read_profile(installer: Path) -> InstallProfile:
     with zipfile.ZipFile(installer) as archive:
         try:
-            raw = json.loads(archive.read("install_profile.json").decode("utf-8"))
+            raw = json.loads(archive.read("install_profile.json").decode("utf-8-sig"))
         except KeyError as exc:
             raise ProcessorError("installer 里没有 install_profile.json") from exc
         json_entry = str(raw.get("json") or "/version.json").lstrip("/")
         try:
-            version_json = json.loads(archive.read(json_entry).decode("utf-8"))
+            version_json = json.loads(archive.read(json_entry).decode("utf-8-sig"))
         except KeyError:
-            version_json = json.loads(raw.get("versionInfo") or "{}")
+            ver_info = raw.get("versionInfo")
+            if isinstance(ver_info, dict):
+                version_json = ver_info
+            elif isinstance(ver_info, str) and ver_info.strip():
+                version_json = json.loads(ver_info.lstrip("\ufeff"))
+            else:
+                version_json = {}
     if not version_json:
         raise ProcessorError("installer 里没有版本 JSON（既没有 json 也没有 versionInfo）")
     install = raw.get("install") or {}
-    libraries = raw.get("libraries") or (install.get("libraries") if isinstance(install, dict) else None) or []
+    install_dict = install if isinstance(install, dict) else {}
+    libraries = raw.get("libraries") or install_dict.get("libraries") or []
     return InstallProfile(
-        minecraft=str(raw.get("minecraft") or ""),
-        version=str(raw.get("version") or ""),
+        minecraft=str(raw.get("minecraft") or install_dict.get("minecraft") or ""),
+        version=str(raw.get("version") or install_dict.get("version") or ""),
         json_entry=json_entry,
         data=raw.get("data") or {},
         processors=raw.get("processors") or [],
         libraries=libraries,
         version_json=version_json,
-        install=install if isinstance(install, dict) else {},
+        install=install_dict,
     )
 
 
@@ -247,19 +255,25 @@ def read_profile(installer: Path) -> InstallProfile:
 
 
 def _copy_legacy_root_jar(installer: Path, layout: GameLayout, install: dict) -> None:
-    """老 installer 的 forge universal jar 在压缩包根目录，按 install.filePath 放置。"""
+    """老 installer 的 forge universal jar 在压缩包根目录，按 install.path（Maven 坐标）或 install.filePath 放置。"""
     file_path = str(install.get("filePath") or "").strip()
     if not file_path:
         return
-    target = safe_library_path(layout, file_path, "install.filePath")
+    maven_path = str(install.get("path") or "").strip()
+    if maven_path and ":" in maven_path:
+        target_rel = artifact_relative_path(maven_path)
+        target = safe_library_path(layout, target_rel, "install.path")
+    else:
+        target = safe_library_path(layout, file_path, "install.filePath")
     if target.is_file():
         return
-    wanted = Path(file_path).name
+    wanted_entry = file_path.lstrip("/")
+    wanted_name = Path(file_path).name
     with zipfile.ZipFile(installer) as archive:
         for entry in archive.namelist():
             if entry.startswith("maven/") or entry.endswith("/"):
                 continue
-            if Path(entry).name != wanted:
+            if entry != wanted_entry and Path(entry).name != wanted_name:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(entry) as source, target.open("wb") as sink:
@@ -291,7 +305,11 @@ def _download_profile_libraries(
 ) -> DownloadReport:
     jobs: list[DownloadJob] = []
     for entry in libraries:
+        if entry.get("clientreq") is False:
+            continue
         artifact = (entry.get("downloads") or {}).get("artifact") or {}
+        if not artifact and entry.get("natives"):
+            continue
         path = artifact.get("path")
         url = artifact.get("url")
         if not path:
@@ -302,6 +320,8 @@ def _download_profile_libraries(
                 continue
         if not path:
             continue
+        if not url and entry.get("url"):
+            url = f"{str(entry['url']).rstrip('/')}/{path}"
         destination = safe_library_path(layout, path, "install_profile 库")
         if destination.is_file():
             continue
@@ -354,6 +374,8 @@ def _run_processor(
     cwd: Path,
     on_line: Callable[[str], None] | None = None,
     cancel=None,
+    timeout: int = 600,
+    idle_timeout: int = 180,
 ) -> None:
     command = [str(java), "-cp", os.pathsep.join(str(p) for p in classpath + [jar]), _main_class(jar), *args]
     output: list[str] = []
@@ -369,25 +391,55 @@ def _run_processor(
     )
     assert process.stdout is not None
 
+    last_output = [time.monotonic()]
+
     def pump() -> None:
         for line in process.stdout:  # type: ignore[union-attr]
             text = line.rstrip("\r\n")
             output.append(text)
+            last_output[0] = time.monotonic()
             if on_line:
                 on_line(text)
 
     thread = threading.Thread(target=pump, daemon=True)
     thread.start()
-    if cancel is not None:
-
-        def _watch() -> None:
-            while process.poll() is None:
-                if cancel.wait(0.2):
-                    process.kill()
-                    return
-
-        threading.Thread(target=_watch, daemon=True).start()
-    code = process.wait()
+    started = time.monotonic()
+    code: int | None = None
+    while True:
+        code = process.poll()
+        if code is not None:
+            break
+        if cancel is not None and cancel.cancelled():
+            process.kill()
+            try:
+                code = process.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                code = -9
+            break
+        now = time.monotonic()
+        if now - last_output[0] > idle_timeout:
+            process.kill()
+            try:
+                process.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+            thread.join(timeout=2)
+            raise ProcessorError(
+                f"processor 已经 {idle_timeout} 秒没有任何输出，判定卡死并终止：{jar.name}\n"
+                + "\n".join(output[-20:])
+            )
+        if now - started > timeout:
+            process.kill()
+            try:
+                process.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+            thread.join(timeout=2)
+            raise ProcessorError(
+                f"processor 超过 {timeout} 秒没结束，已终止：{jar.name}\n"
+                + "\n".join(output[-20:])
+            )
+        time.sleep(0.2)
     thread.join(timeout=5)
     if cancel is not None:
         cancel.raise_if_cancelled()

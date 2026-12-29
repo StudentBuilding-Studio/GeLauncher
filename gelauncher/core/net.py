@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import gzip
 import hashlib
 import http.client
 import io
@@ -83,6 +84,8 @@ BMCLAPI = Source(
         # NeoForge：镜像保留了官方的 /releases 段（实测 /maven/org/... 会卡住，
         # /maven/releases/org/... 才是 200），所以这里只换 host、不动路径
         ("maven.neoforged.net", "https://bmclapi2.bangbang93.com/maven"),
+        # Modrinth CDN（整合包/资源下载）
+        ("cdn.modrinth.com", "https://mod.mcimirror.top"),
     ),
     allow_insecure_tls=True,
 )
@@ -132,6 +135,7 @@ class DownloadJob:
     sha1: str | None = None
     size: int | None = None
     label: str = ""
+    sha512: str | None = None
 
     def describe(self) -> str:
         return self.label or self.destination.name
@@ -163,15 +167,30 @@ def sha1_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify(path: Path, sha1: str | None, size: int | None = None) -> bool:
+def sha512_of(path: Path) -> str:
+    digest = hashlib.sha512()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(CHUNK * 8), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify(
+    path: Path,
+    sha1: str | None,
+    size: int | None = None,
+    sha512: str | None = None,
+) -> bool:
     path = Path(path)
     if not path.is_file():
         return False
     if size is not None and path.stat().st_size != size:
         return False
-    if sha1 is None:
-        return True
-    return sha1_of(path).lower() == sha1.lower()
+    if sha512 is not None and sha512_of(path).lower() != sha512.lower():
+        return False
+    if sha1 is not None and sha1_of(path).lower() != sha1.lower():
+        return False
+    return True
 
 
 def _ssl_context(insecure: bool) -> ssl.SSLContext:
@@ -206,6 +225,16 @@ class _KeepAliveResponse:
             _drop_connection(self._connection)
             raise
 
+    def abort(self) -> None:
+        """强制打断阻塞中的读取并丢弃连接（取消或赛跑落败时调用）。"""
+        sock = getattr(self._connection, "sock", None)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        _drop_connection(self._connection)
+
     def close(self) -> None:
         try:
             # 没读完的 body 不排空的话，这条连接不能复用
@@ -217,11 +246,14 @@ class _KeepAliveResponse:
     def __enter__(self) -> "_KeepAliveResponse":
         return self
 
-    def __exit__(self, *_exc) -> None:
+    def __exit__(self, exc_type, _exc_val, _exc_tb) -> None:
+        if exc_type is not None:
+            self.abort()
+            return
         self.close()
 
 
-def _connections() -> dict[tuple[str, int, bool], http.client.HTTPConnection]:
+def _connections() -> dict[tuple, http.client.HTTPConnection]:
     pool = getattr(_CONN_LOCAL, "pool", None)
     if pool is None:
         pool = {}
@@ -338,7 +370,7 @@ def _connection(
     insecure: bool,
     proxy: tuple[str, int, str] | None = None,
 ) -> http.client.HTTPConnection:
-    key = (host, port, insecure, proxy)
+    key = (scheme, host, port, insecure, proxy)
     pool = _connections()
     connection = pool.get(key)
     if connection is not None and connection.sock is None:
@@ -373,9 +405,29 @@ def _connection(
     return connection
 
 
-def _open(url: str, timeout: float, insecure: bool):
-    """GET 一个 URL，尽量复用已有连接（每个线程、每台主机一条）。"""
+def open_request(
+    url: str,
+    *,
+    method: str = "GET",
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 20.0,
+    insecure: bool = False,
+    accept_gzip: bool = False,
+):
+    """发一个 HTTP 请求，尽量复用已有连接（每个线程、每台主机一条）。
+
+    处理重定向与 >=400 状态（抛 ``HTTPError``），供上层复用代理和连接池。
+    """
     current = url
+    request_method = method.upper()
+    request_body = body
+    base_headers: dict[str, str] = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+    if accept_gzip:
+        base_headers["Accept-Encoding"] = "gzip"
+    if headers:
+        base_headers.update(headers)
+    connection: http.client.HTTPConnection | None = None
     for _ in range(6):
         parts = urllib.parse.urlsplit(current)
         scheme = parts.scheme.lower()
@@ -386,16 +438,36 @@ def _open(url: str, timeout: float, insecure: bool):
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
-        headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+        request_headers = dict(base_headers)
         if proxy is not None:
             if proxy[2]:
-                headers["Proxy-Authorization"] = proxy[2]
+                request_headers["Proxy-Authorization"] = proxy[2]
             if scheme != "https":
                 # 普通 HTTP 代理要求请求行是绝对地址
                 path = f"http://{host}:{port}{path}"
+        reused = connection.sock is not None
         try:
-            connection.request("GET", path, headers=headers)
+            connection.request(request_method, path, body=request_body, headers=request_headers)
             response = connection.getresponse()
+        except (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            ConnectionResetError,
+            BrokenPipeError,
+        ):
+            _drop_connection(connection)
+            if reused and request_method in ("GET", "HEAD"):
+                connection = _connection(scheme, host, port, timeout, insecure, proxy)
+                try:
+                    connection.request(
+                        request_method, path, body=request_body, headers=request_headers
+                    )
+                    response = connection.getresponse()
+                except Exception:
+                    _drop_connection(connection)
+                    raise
+            else:
+                raise
         except Exception:
             _drop_connection(connection)
             raise
@@ -409,21 +481,39 @@ def _open(url: str, timeout: float, insecure: bool):
             if not location:
                 return _KeepAliveResponse(connection, response)
             current = urllib.parse.urljoin(current, location)
+            if response.status == 303 or (
+                response.status in (301, 302) and request_method not in ("GET", "HEAD")
+            ):
+                request_method = "GET"
+                request_body = None
+                base_headers.pop("Content-Type", None)
+                base_headers.pop("Content-Length", None)
             continue
 
         if response.status >= 400:
             try:
-                body = response.read()
+                error_body = response.read()
             except (http.client.HTTPException, OSError):
-                body = b""
+                error_body = b""
                 _drop_connection(connection)
             raise urllib.error.HTTPError(
-                current, response.status, response.reason, response.headers, io.BytesIO(body)
+                current, response.status, response.reason, response.headers, io.BytesIO(error_body)
             )
 
         return _KeepAliveResponse(connection, response)
 
+    if connection is not None:
+        _drop_connection(connection)
     raise DownloadError(f"重定向次数过多：{url}")
+
+
+def _open(url: str, timeout: float, insecure: bool, *, accept_gzip: bool = False):
+    """GET 一个 URL，尽量复用已有连接（每个线程、每台主机一条）。"""
+    if accept_gzip:
+        return open_request(
+            url, timeout=timeout, insecure=insecure, accept_gzip=True
+        )
+    return open_request(url, timeout=timeout, insecure=insecure)
 
 
 def _is_cert_error(exc: BaseException) -> bool:
@@ -433,6 +523,24 @@ def _is_cert_error(exc: BaseException) -> bool:
 
 
 ProgressCallback = Callable[[int, int, str], None]
+
+
+def _retry_delay(exc: BaseException, attempt: int) -> float:
+    """计算重试前要等待的秒数；HTTP 429 优先尊重 Retry-After。"""
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+        raw = exc.headers.get("Retry-After") if exc.headers is not None else None
+        delay: float | None = None
+        if raw is not None:
+            try:
+                parsed = float(str(raw).strip())
+            except (TypeError, ValueError):
+                parsed = None
+            if parsed is not None and parsed > 0:
+                delay = min(max(parsed, 0.5), 15.0)
+        if delay is None:
+            delay = min(2.0 * (2**attempt), 15.0)
+        return delay
+    return min(2**attempt * 0.5, 4)
 
 
 def _is_transport_error(exc: BaseException) -> bool:
@@ -448,6 +556,17 @@ def _is_transport_error(exc: BaseException) -> bool:
     return _is_cert_error(exc)
 
 
+def _is_non_retryable_http(exc: BaseException) -> bool:
+    """4xx 里的确定性客户端错误：重试同一个 URL 没有意义。"""
+    return isinstance(exc, urllib.error.HTTPError) and exc.code in (
+        400,
+        401,
+        403,
+        404,
+        410,
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 源健康度（进程级缓存，带 TTL）
 # ---------------------------------------------------------------------------
@@ -459,23 +578,35 @@ HEALTH_OK_TTL = 600.0     # 10 分钟内认为"这个源在这台主机上是好
 HEALTH_BAD_TTL = 180.0    # 3 分钟内不再优先用
 
 _DEAD_LOCK = threading.Lock()
-#: (source.name, host) → 错误信息；进程级，跨 Fetcher 共享
-_DEAD: dict[tuple[str, str], str] = {}
+#: (source.name, host) → (错误信息, 时间戳)；进程级，跨 Fetcher 共享
+_DEAD: dict[tuple[str, str], tuple[str, float]] = {}
+DEAD_TTL = 180.0
 
 
 def _dead_get(key: tuple[str, str]) -> str | None:
     with _DEAD_LOCK:
-        return _DEAD.get(key)
+        entry = _DEAD.get(key)
+        if entry is None:
+            return None
+        reason, stamp = entry
+        if time.time() - stamp > DEAD_TTL:
+            _DEAD.pop(key, None)
+            return None
+        return reason
 
 
 def _dead_set(key: tuple[str, str], reason: str) -> None:
     with _DEAD_LOCK:
-        _DEAD[key] = reason
+        _DEAD[key] = (reason, time.time())
 
 
 def _dead_all() -> dict[tuple[str, str], str]:
     with _DEAD_LOCK:
-        return dict(_DEAD)
+        now = time.time()
+        expired = [key for key, (_reason, stamp) in _DEAD.items() if now - stamp > DEAD_TTL]
+        for key in expired:
+            _DEAD.pop(key, None)
+        return {key: reason for key, (reason, _stamp) in _DEAD.items()}
 
 
 def _health_get(key: tuple[str, str]) -> bool | None:
@@ -636,50 +767,90 @@ class Fetcher:
         candidate = source.rewrite(url)
         for attempt in range(self.retries):
             try:
-                with _open(candidate, self.timeout, False) as response:
+                with _open(candidate, self.timeout, False, accept_gzip=True) as response:
                     data = response.read()
+                    encoding = str(response.headers.get("Content-Encoding", "") or "").lower()
+                    if "gzip" in encoding:
+                        try:
+                            data = gzip.decompress(data)
+                        except Exception:  # noqa: BLE001 - 数据本身没压缩就保留原样
+                            pass
                 self._note_success(source, url)
                 return data
             except Exception as exc:  # noqa: BLE001 - 要按错误类型分类处理
                 self._note_failure(source, url, exc)
                 if _is_cert_error(exc) and source.allow_insecure_tls:
                     try:
-                        with _open(candidate, self.timeout, True) as response:
+                        with _open(candidate, self.timeout, True, accept_gzip=True) as response:
                             data = response.read()
+                            encoding = str(
+                                response.headers.get("Content-Encoding", "") or ""
+                            ).lower()
+                            if "gzip" in encoding:
+                                try:
+                                    data = gzip.decompress(data)
+                                except Exception:  # noqa: BLE001
+                                    pass
                         self._note_success(source, url)
                         return data
                     except Exception as inner:  # noqa: BLE001
                         self._note_failure(source, url, inner)
                         exc = inner
+                if _is_non_retryable_http(exc):
+                    errors.append(f"{source.name} {candidate} → {exc}")
+                    break
                 if attempt == self.retries - 1:
                     errors.append(f"{source.name} {candidate} → {exc}")
-                time.sleep(min(2**attempt * 0.5, 4))
+                else:
+                    time.sleep(_retry_delay(exc, attempt))
         return None
 
-    def get_bytes(self, url: str, *, label: str = "", ttl: float = 0.0) -> bytes:
-        """取一个小文件。
+    def get_bytes(self, url: str, *, label: str = "", ttl: float = 0.0, allow_stale: bool = False) -> bytes:
+        """取一个小文件（向后兼容接口，等价于 ``get_bytes_with_meta(...)[0]``）。"""
+        return self.get_bytes_with_meta(
+            url, label=label, ttl=ttl, allow_stale=allow_stale
+        )[0]
+
+    def get_bytes_with_meta(
+        self,
+        url: str,
+        *,
+        label: str = "",
+        ttl: float = 0.0,
+        allow_stale: bool = False,
+    ) -> tuple[bytes, bool]:
+        """取一个小文件，返回 ``(data, from_stale_cache)``。
 
         ``ttl`` > 0 且设置了 ``cache_dir`` 时走磁盘缓存（HMCL 的 cache repository 做法）：
         元数据类请求基本是读本地，重复安装/查版本几乎不花时间。
+        联网失败且 ``allow_stale=True`` 时，允许退回磁盘上的过期缓存（第二个返回值 True）。
         """
-        cached = self._cache_read(url, ttl)
-        if cached is not None:
-            return cached
+        if ttl > 0:
+            cached = self._cache_read(url, ttl)
+            if cached is not None:
+                return cached, False
 
-        sources = self._ordered_sources(url)
-        if self.race and len(sources) > 1:
-            data = self._get_bytes_racing(url, sources, label)
-        else:
-            errors: list[str] = []
-            data = None
-            for source in sources:
-                data = self._get_once(source, url, errors)
-                if data is not None:
-                    break
-            if data is None:
-                raise DownloadError(f"下载失败 {label or url}：{' | '.join(errors)}")
+        try:
+            sources = self._ordered_sources(url)
+            if self.race and len(sources) > 1:
+                data = self._get_bytes_racing(url, sources, label)
+            else:
+                errors: list[str] = []
+                data = None
+                for source in sources:
+                    data = self._get_once(source, url, errors)
+                    if data is not None:
+                        break
+                if data is None:
+                    raise DownloadError(f"下载失败 {label or url}：{' | '.join(errors)}")
+        except DownloadError:
+            if allow_stale:
+                stale = self._cache_read_stale(url)
+                if stale is not None:
+                    return stale, True
+            raise
         self._cache_write(url, data)
-        return data
+        return data, False
 
     # ------------------------------------------------------------------ 缓存
 
@@ -697,6 +868,18 @@ class Fetcher:
             return None
         try:
             if time.time() - path.stat().st_mtime > ttl:
+                return None
+            return path.read_bytes()
+        except OSError:
+            return None
+
+    def _cache_read_stale(self, url: str) -> bytes | None:
+        """无视 ttl 读取磁盘缓存（离线兜底用）。"""
+        path = self._cache_path(url)
+        if path is None:
+            return None
+        try:
+            if not path.is_file():
                 return None
             return path.read_bytes()
         except OSError:
@@ -736,10 +919,16 @@ class Fetcher:
 
     # ------------------------------------------------------------------ 单文件
 
-    def download(self, job: DownloadJob) -> DownloadReport:
+    def download(
+        self,
+        job: DownloadJob,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> DownloadReport:
         report = DownloadReport()
         destination = Path(job.destination)
-        if verify(destination, job.sha1, job.size):
+        if should_stop is not None and should_stop():
+            raise Cancelled("任务已取消")
+        if verify(destination, job.sha1, job.size, job.sha512):
             report.skipped = 1
             report.bytes_written = destination.stat().st_size
             return report
@@ -748,38 +937,58 @@ class Fetcher:
 
         # 和 HMCL 一样：候选 URL 并发抢，谁先下完用谁。
         # 之前是"先官方、超时再镜像"，光等官方超时就能把 8 个小库拖成三分钟。
-        candidates = [
-            (job_url, source)
-            for job_url in job.urls
-            for source in self._ordered_sources(job_url)
-        ]
+        candidates: list[tuple[str, Source]] = []
+        seen_urls: set[str] = set()
+        for job_url in job.urls:
+            for source in self._ordered_sources(job_url):
+                rewritten = source.rewrite(job_url)
+                if rewritten in seen_urls:
+                    continue
+                seen_urls.add(rewritten)
+                candidates.append((job_url, source))
         if self.race and len(candidates) > 1:
-            raced = self._download_racing(job, destination, candidates)
+            raced = self._download_racing(job, destination, candidates, should_stop)
             if raced is not None:
                 return raced
 
-        part = destination.with_name(destination.name + ".part")
+        part = destination.with_name(f"{destination.name}.{threading.get_ident()}.part")
         errors: list[str] = []
 
-        for job_url in job.urls:
-            for source in self._ordered_sources(job_url):
-                for url in dict.fromkeys([source.rewrite(job_url)]):
-                    for attempt in range(self.retries):
-                        try:
-                            written = self._stream_to(url, part, job, source)
-                            if not verify(part, job.sha1, job.size):
-                                raise DownloadError(f"校验失败（sha1 不匹配）：{job.describe()}")
-                            os.replace(part, destination)
-                            report.downloaded = 1
-                            report.bytes_written = written
-                            self._note_success(source, job_url)
-                            return report
-                        except Exception as exc:  # noqa: BLE001
-                            part.unlink(missing_ok=True)
-                            self._note_failure(source, job_url, exc)
-                            if attempt == self.retries - 1:
-                                errors.append(f"{source.name} {url} → {exc}")
-                            time.sleep(min(2**attempt * 0.5, 4))
+        if should_stop is not None and should_stop():
+            raise Cancelled("任务已取消")
+        for job_url, source in candidates:
+            url = source.rewrite(job_url)
+            for attempt in range(self.retries):
+                if should_stop is not None and should_stop():
+                    raise Cancelled("任务已取消")
+                try:
+                    written = self._stream_to(url, part, job, source, should_stop)
+                    if not verify(part, job.sha1, job.size, job.sha512):
+                        raise DownloadError(f"校验失败（sha1 不匹配）：{job.describe()}")
+                    os.replace(part, destination)
+                    report.downloaded = 1
+                    report.bytes_written = written
+                    self._note_success(source, job_url)
+                    return report
+                except _Cancelled:
+                    part.unlink(missing_ok=True)
+                    raise Cancelled("任务已取消")
+                except Exception as exc:  # noqa: BLE001
+                    part.unlink(missing_ok=True)
+                    self._note_failure(source, job_url, exc)
+                    if _is_non_retryable_http(exc):
+                        errors.append(f"{source.name} {url} → {exc}")
+                        if should_stop is not None and should_stop():
+                            raise Cancelled("任务已取消")
+                        break
+                    if attempt == self.retries - 1:
+                        errors.append(f"{source.name} {url} → {exc}")
+                        if should_stop is not None and should_stop():
+                            raise Cancelled("任务已取消")
+                    else:
+                        if should_stop is not None and should_stop():
+                            raise Cancelled("任务已取消")
+                        time.sleep(_retry_delay(exc, attempt))
 
         report.failures.append((job.describe(), " | ".join(errors) or "未知错误"))
         return report
@@ -789,25 +998,49 @@ class Fetcher:
         job: DownloadJob,
         destination: Path,
         candidates: Sequence[tuple[str, Source]],
+        should_stop: Callable[[], bool] | None = None,
     ) -> DownloadReport | None:
         """多个候选 URL 同时下载同一个文件，第一个校验通过的采用。
 
         每个候选写自己的 ``.part``，只有校验通过后才去抢 ``os.replace``；
-        抢输的（或失败的）自己清理临时文件。这里不用"取消事件"互相打断，
-        免得把内部异常混进真正的错误列表。
+        抢输的（或失败的）自己清理临时文件。一旦有 winner 就通过内部
+        ``race_done`` 通知其他慢候选尽早退出。
         """
         errors: list[str] = []
         lock = threading.Lock()
         winners: list[tuple[Source, str, int]] = []
+        race_done = threading.Event()
+        active_responses: list[_KeepAliveResponse] = []
+        if should_stop is not None and should_stop():
+            raise Cancelled("任务已取消")
 
-        def attempt(candidate: tuple[str, Source]) -> bool:
+        def internal_stop() -> bool:
+            return race_done.is_set() or (should_stop is not None and should_stop())
+
+        def abort_others(keep: _KeepAliveResponse | None = None) -> None:
+            with lock:
+                targets = [r for r in active_responses if r is not keep]
+            for resp in targets:
+                if hasattr(resp, "abort"):
+                    resp.abort()
+
+        def track_response(resp) -> None:
+            with lock:
+                active_responses.append(resp)
+            if internal_stop() and hasattr(resp, "abort"):
+                resp.abort()
+
+        def attempt(index: int, candidate: tuple[str, Source]) -> bool:
             job_url, source = candidate
             url = source.rewrite(job_url)
-            part = destination.with_name(f"{destination.name}.{abs(hash((source.name, url)))}.part")
+            tag = abs(hash((source.name, url)))
+            part = destination.with_name(f"{destination.name}.{index}.{tag}.part")
             part.unlink(missing_ok=True)
             try:
-                written = self._stream_to(url, part, job, source)
-                if not verify(part, job.sha1, job.size):
+                written = self._stream_to(
+                    url, part, job, source, internal_stop, on_response=track_response
+                )
+                if not verify(part, job.sha1, job.size, job.sha512):
                     raise DownloadError("校验失败（sha1 不匹配）")
                 with lock:
                     if winners:
@@ -819,7 +1052,14 @@ class Fetcher:
                         part.unlink(missing_ok=True)
                         raise
                     winners.append((source, job_url, written))
+                race_done.set()
+                abort_others()
                 return True
+            except _Cancelled:
+                part.unlink(missing_ok=True)
+                if should_stop is not None and should_stop():
+                    raise Cancelled("任务已取消")
+                return False
             except Exception as exc:  # noqa: BLE001
                 part.unlink(missing_ok=True)
                 with lock:
@@ -828,12 +1068,45 @@ class Fetcher:
                 return False
 
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates))
-        futures = [pool.submit(attempt, candidate) for candidate in candidates]
+        futures = [
+            pool.submit(attempt, index, candidate)
+            for index, candidate in enumerate(candidates)
+        ]
         try:
-            concurrent.futures.wait(futures)
+            for future in concurrent.futures.as_completed(futures):
+                if should_stop is not None and should_stop():
+                    race_done.set()
+                    abort_others()
+                    raise Cancelled("任务已取消")
+                try:
+                    won = future.result()
+                except Cancelled:
+                    race_done.set()
+                    abort_others()
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    if should_stop is not None and should_stop():
+                        race_done.set()
+                        abort_others()
+                        raise Cancelled("任务已取消")
+                    with lock:
+                        errors.append(str(exc))
+                    continue
+                if won:
+                    source, job_url, written = winners[0]
+                    self._note_success(source, job_url)
+                    report = DownloadReport()
+                    report.downloaded = 1
+                    report.bytes_written = written
+                    return report
         finally:
+            race_done.set()
+            abort_others()
+            concurrent.futures.wait(futures, timeout=1.0)
             pool.shutdown(wait=False)
 
+        if should_stop is not None and should_stop():
+            raise Cancelled("任务已取消")
         if winners:
             source, job_url, written = winners[0]
             self._note_success(source, job_url)
@@ -854,13 +1127,21 @@ class Fetcher:
         job: DownloadJob,
         source: Source,
         should_stop: Callable[[], bool] | None = None,
+        on_response: Callable[[object], None] | None = None,
     ) -> int:
         written = 0
         insecure = False
         while True:
             try:
                 with _open(url, self.timeout, insecure) as response:
-                    total = job.size or int(response.headers.get("Content-Length") or 0)
+                    if on_response is not None:
+                        on_response(response)
+                    raw_length = response.headers.get("Content-Length")
+                    try:
+                        parsed_length = int(raw_length) if raw_length is not None else 0
+                    except (TypeError, ValueError):
+                        parsed_length = 0
+                    total = job.size or parsed_length
                     if total and total > MAX_DOWNLOAD_BYTES:
                         raise DownloadError(
                             f"文件过大（{total} 字节），超过下载上限：{job.describe()}"
@@ -899,7 +1180,14 @@ class Fetcher:
         should_stop: Callable[[], bool] | None = None,
     ) -> DownloadReport:
         total = DownloadReport()
-        job_list = list(jobs)
+        job_list: list[DownloadJob] = []
+        seen_dests: set[str] = set()
+        for job in jobs:
+            key = os.path.normcase(str(Path(job.destination).resolve()))
+            if key in seen_dests:
+                continue
+            seen_dests.add(key)
+            job_list.append(job)
         if not job_list:
             return total
 
@@ -907,7 +1195,7 @@ class Fetcher:
             if should_stop is not None and should_stop():
                 raise Cancelled("任务已取消")
             try:
-                return self.download(job)
+                return self.download(job, should_stop=should_stop)
             except Cancelled:
                 raise
             except Exception as exc:  # noqa: BLE001 - 单个失败不能拖垮整批

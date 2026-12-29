@@ -31,6 +31,7 @@ class VanillaInstallDialog(Dialog):
         self.ready = False
         self._poll_after: str | None = None
         self._pending: tuple[str, object] | None = None
+        self._fetch_seq = 0
 
         toolbar = ctk.CTkFrame(self, fg_color="transparent")
         toolbar.pack(fill="x", padx=14, pady=(14, 6))
@@ -52,20 +53,31 @@ class VanillaInstallDialog(Dialog):
         )
         self.filter_entry = toolbar.winfo_children()[-1]
         self.filter_entry.bind("<KeyRelease>", lambda _e: self.refresh_rows())
-        button(toolbar, "刷新列表", self.fetch).pack(side="right")
+        button(toolbar, "刷新列表", lambda: self.fetch(force=True)).pack(side="right")
 
         body = ctk.CTkFrame(self, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=14)
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
-        self.tree = InstanceList(
+        list_card = ctk.CTkFrame(
             body,
+            corner_radius=10,
+            fg_color=theme.CARD,
+            border_width=1,
+            border_color=theme.BORDER,
+        )
+        list_card.grid(row=0, column=0, sticky="nsew")
+        list_card.rowconfigure(0, weight=1)
+        list_card.columnconfigure(0, weight=1)
+        self.tree = InstanceList(
+            list_card,
             headers=("版本", "类型", "发布时间"),
             column_widths=(300, 90, 170),
+            card_bg=True,
             on_double=lambda _iid: self.install_selected(),
             on_row=lambda _iid: self._sync_instance_name(),
         )
-        self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._sync_instance_name())
 
         form = ctk.CTkFrame(self, fg_color="transparent")
@@ -99,21 +111,30 @@ class VanillaInstallDialog(Dialog):
 
     # ------------------------------------------------------------------ 拉取
 
-    def fetch(self) -> None:
+    def fetch(self, *, force: bool = False) -> None:
+        self._fetch_seq += 1
+        seq = self._fetch_seq
+        self._pending = None
         self.ready = False
         self.install_button.configure(state="disabled")
         self.status_var.set("正在拉取版本列表…")
-        fetcher = self.app.make_fetcher()
+        maker = getattr(self.app, "make_meta_fetcher", None)
+        fetcher = maker() if callable(maker) else self.app.make_fetcher()
+        ttl = 0 if force else 600
 
         def work() -> None:
             from gelauncher.core.install_vanilla import remote_versions
 
             try:
-                versions = remote_versions(fetcher)
+                versions = remote_versions(
+                    fetcher, ttl=ttl, allow_stale=True
+                )
             except Exception as exc:  # noqa: BLE001
-                self._pending = ("error", str(exc))
+                if seq == self._fetch_seq:
+                    self._pending = (seq, "error", str(exc))
                 return
-            self._pending = ("ok", versions)
+            if seq == self._fetch_seq:
+                self._pending = (seq, "ok", versions)
 
         threading.Thread(target=work, daemon=True).start()
         if self._poll_after is None:
@@ -125,11 +146,12 @@ class VanillaInstallDialog(Dialog):
             return
         pending, self._pending = self._pending, None
         if pending is not None:
-            kind, payload = pending
-            if kind == "ok":
-                self._loaded(payload)  # type: ignore[arg-type]
-            else:
-                self._failed(str(payload))
+            seq, kind, payload = pending
+            if seq == self._fetch_seq:
+                if kind == "ok":
+                    self._loaded(payload)  # type: ignore[arg-type]
+                else:
+                    self._failed(str(payload))
         self._poll_after = self.after(80, self._poll)
 
     def destroy(self) -> None:
@@ -202,6 +224,8 @@ class VanillaInstallDialog(Dialog):
             self.install_button.configure(state="disabled")
 
     def install_selected(self) -> None:
+        if not self.ready:
+            return
         selection = self.tree.selection()
         if not selection:
             messagebox.showinfo("还没选版本", "先在列表里点一个版本", parent=self)

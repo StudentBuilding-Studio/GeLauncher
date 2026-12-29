@@ -148,7 +148,13 @@ def _request(
         status = exc.code
         body = exc.read()
     except urllib.error.URLError as exc:
-        raise MSAuthError(f"连不上微软服务器：{exc.reason}") from exc
+        raise MSAuthError(
+            f"连不上微软服务器：{exc.reason}（如登录失败请检查或关闭系统代理后重试）"
+        ) from exc
+    except (TimeoutError, OSError) as exc:
+        raise MSAuthError(
+            f"连接微软服务器超时或中断：{exc}（如登录失败请检查或关闭系统代理后重试）"
+        ) from exc
 
     try:
         payload = json.loads(body.decode("utf-8")) if body else {}
@@ -190,12 +196,32 @@ def poll_device_token(
     sleep: Callable[[float], None] = time.sleep,
     on_status: Callable[[str], None] | None = None,
     now: Callable[[], float] = time.time,
+    cancelled: Callable[[], bool] | None = None,
 ) -> MsaToken:
     """轮询直到用户完成登录。``authorization_pending`` 是正常状态。"""
     interval = max(1, device.interval)
     deadline = now() + device.expires_in
     token_url = _url(device.authority, TOKEN_PATH)
+
+    def _check_cancelled() -> None:
+        if cancelled is not None and cancelled():
+            raise MSAuthError("已取消登录")
+
+    def _wait(seconds: float) -> None:
+        _check_cancelled()
+        if sleep is time.sleep:
+            remaining = float(seconds)
+            while remaining > 0:
+                chunk = min(0.2, remaining)
+                sleep(chunk)
+                remaining -= chunk
+                _check_cancelled()
+            return
+        sleep(seconds)
+        _check_cancelled()
+
     while now() < deadline:
+        _check_cancelled()
         status, payload = _request(
             "POST",
             token_url,
@@ -211,11 +237,11 @@ def poll_device_token(
         if error == "authorization_pending":
             if on_status is not None:
                 on_status("等待你在浏览器里完成登录…")
-            sleep(interval)
+            _wait(interval)
             continue
         if error == "slow_down":
             interval += 5
-            sleep(interval)
+            _wait(interval)
             continue
         if error == "expired_token":
             raise MSAuthError("设备代码过期了，重新开始登录。")

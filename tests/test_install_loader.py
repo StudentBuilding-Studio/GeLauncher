@@ -341,3 +341,297 @@ def test_missing_loader_library_fails_install(tmp_path, monkeypatch):
         assert "加载器库缺失" in str(exc)
     else:  # pragma: no cover
         raise AssertionError("加载器库缺失时应当失败")
+
+
+def test_forge_versions_from_mirror_preserves_branch():
+    payload = json.dumps(
+        [
+            {"version": "10.13.4.1614", "branch": "1.7.10"},
+            {"version": "10.13.4.1614-1.7.10", "branch": "1.7.10"},
+            {"version": "10.13.4.1700", "branch": None},
+            {"version": "10.13.4.1800", "branch": ""},
+        ]
+    ).encode()
+
+    class FakeFetcher:
+        def get_bytes(self, url, label="", ttl=0.0):
+            return payload
+
+    versions = install_loader.forge_versions_from_mirror(FakeFetcher(), "1.7.10")
+    assert versions == [
+        "10.13.4.1614-1.7.10",
+        "10.13.4.1614-1.7.10",
+        "10.13.4.1700",
+        "10.13.4.1800",
+    ]
+
+
+def test_install_neoforge_1_20_1_uses_legacy_forge_coordinate(tmp_path, monkeypatch):
+    from gelauncher.core.java import JavaRuntime
+    from gelauncher.core.net import BMCLAPI, OFFICIAL
+
+    layout = _game_dir(tmp_path, mc_version="1.20.1")
+    captured: dict = {}
+
+    def fake_download_installer(fetcher, urls, destination, label, *, cancel=None):
+        captured["urls"] = list(urls)
+        captured["label"] = label
+        captured["cancel"] = cancel
+        destination.write_bytes(b"fake installer")
+        return destination
+
+    monkeypatch.setattr(install_loader, "_download_installer", fake_download_installer)
+    monkeypatch.setattr(install_loader, "_has_processors", lambda path: False)
+    monkeypatch.setattr(
+        install_loader,
+        "_resolve_loader_java",
+        lambda *a, **k: JavaRuntime(path=tmp_path / "java.exe", version="17.0.1"),
+    )
+    monkeypatch.setattr(
+        install_loader, "seed_install_profile_libraries", lambda *a, **k: (0, [])
+    )
+    monkeypatch.setattr(install_loader, "run_installer", lambda *a, **k: [])
+    monkeypatch.setattr(
+        install_loader, "_new_version_dir", lambda layout, before: "1.20.1-neoforge-47.1.106"
+    )
+    monkeypatch.setattr(install_loader, "verify_installed", lambda *a, **k: None)
+
+    fetcher = Fetcher(sources=(OFFICIAL, BMCLAPI), retries=1, timeout=5)
+    install_loader.install_neoforge(
+        layout,
+        "1.20.1",
+        neoforge_version="47.1.106",
+        fetcher=fetcher,
+        attach=False,
+    )
+    label = "forge-1.20.1-47.1.106-installer.jar"
+    assert captured["label"] == label
+    assert captured["urls"] == [
+        f"https://neoforged.forgecdn.net/releases/net/neoforged/forge/1.20.1-47.1.106/{label}",
+        f"https://maven.neoforged.net/releases/net/neoforged/forge/1.20.1-47.1.106/{label}",
+    ]
+    assert all("net/neoforged/neoforge" not in url for url in captured["urls"])
+
+    fetcher_official = Fetcher(sources=(OFFICIAL,), retries=1, timeout=5)
+    install_loader.install_neoforge(
+        layout,
+        "1.20.1",
+        neoforge_version="47.1.106",
+        fetcher=fetcher_official,
+        attach=False,
+    )
+    assert captured["urls"] == [
+        f"https://maven.neoforged.net/releases/net/neoforged/forge/1.20.1-47.1.106/{label}"
+    ]
+
+
+def test_read_profile_accepts_bom_and_version_info_dict(tmp_path):
+    import zipfile
+    from gelauncher.core import forge_processors as fp
+
+    installer = tmp_path / "forge-1.6.4-installer.jar"
+    version_info = {
+        "id": "1.6.4-Forge9.11.1.1345",
+        "mainClass": "net.minecraft.launchwrapper.Launch",
+        "libraries": [],
+    }
+    profile = {
+        "install": {"minecraft": "1.6.4", "version": "9.11.1.1345"},
+        "versionInfo": version_info,
+    }
+    raw = ("\ufeff" + json.dumps(profile)).encode("utf-8")
+    with zipfile.ZipFile(installer, "w") as archive:
+        archive.writestr("install_profile.json", raw)
+
+    result = fp.read_profile(installer)
+    assert result.minecraft == "1.6.4"
+    assert result.version == "9.11.1.1345"
+    assert result.version_json == version_info
+
+
+def test_copy_legacy_root_jar_supports_install_path_coordinate(tmp_path):
+    import zipfile
+    from gelauncher.core.forge_processors import _copy_legacy_root_jar
+    from gelauncher.core.layout import GameLayout
+
+    layout = GameLayout(tmp_path / "mc")
+    installer = tmp_path / "forge-1.6.4-installer.jar"
+    with zipfile.ZipFile(installer, "w") as archive:
+        archive.writestr(
+            "forge-1.6.4-9.11.1.1345-universal.jar", b"legacy universal"
+        )
+    _copy_legacy_root_jar(
+        installer,
+        layout,
+        {
+            "filePath": "forge-1.6.4-9.11.1.1345-universal.jar",
+            "path": "net.minecraftforge:minecraftforge:9.11.1.1345",
+        },
+    )
+    target = (
+        layout.libraries_dir
+        / "net/minecraftforge/minecraftforge/9.11.1.1345/minecraftforge-9.11.1.1345.jar"
+    )
+    assert target.read_bytes() == b"legacy universal"
+
+
+def test_mirrored_library_jobs_skips_pure_native_main_jar(tmp_path):
+    from gelauncher.core.layout import GameLayout
+    from gelauncher.core.models import VersionJson
+    from gelauncher.core.rules import Environment
+
+    layout = GameLayout(tmp_path / "mc")
+    version = VersionJson.from_dict(
+        {
+            "id": "1.6.4",
+            "libraries": [
+                {
+                    "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4-nightly-20150209",
+                    "natives": {
+                        "windows": "natives-windows",
+                        "linux": "natives-linux",
+                        "osx": "natives-osx",
+                    },
+                    "downloads": {
+                        "classifiers": {
+                            "natives-windows": {
+                                "path": (
+                                    "org/lwjgl/lwjgl/lwjgl-platform/"
+                                    "2.9.4-nightly-20150209/"
+                                    "lwjgl-platform-2.9.4-nightly-20150209-natives-windows.jar"
+                                ),
+                                "url": (
+                                    "https://libraries.minecraft.net/org/lwjgl/lwjgl/"
+                                    "lwjgl-platform/2.9.4-nightly-20150209/"
+                                    "lwjgl-platform-2.9.4-nightly-20150209-natives-windows.jar"
+                                ),
+                                "sha1": "1" * 40,
+                                "size": 3,
+                            }
+                        }
+                    },
+                }
+            ],
+        }
+    )
+    env = Environment(os_name="windows", arch="x86_64", os_version="10")
+    jobs = install_loader._mirrored_library_jobs(layout, version, env)
+    assert len(jobs) == 1
+    assert jobs[0].destination.name.endswith("-natives-windows.jar")
+    assert not jobs[0].destination.name.endswith(
+        "lwjgl-platform-2.9.4-nightly-20150209.jar"
+    )
+    plain_jobs = install_loader._library_jobs(layout, version, env)
+    assert [job.destination for job in plain_jobs] == [jobs[0].destination]
+
+
+def test_attach_fabric_rolls_back_json_when_library_download_fails(
+    tmp_path: Path, monkeypatch
+):
+    from gelauncher.core.net import DownloadJob, DownloadReport
+
+    layout = GameLayout(tmp_path / ".minecraft")
+    vanilla = json.loads((FIXTURES / "vanilla-1.21.8.json").read_text(encoding="utf-8"))
+    layout.version_json_path("1.21.8").parent.mkdir(parents=True, exist_ok=True)
+    layout.version_json_path("1.21.8").write_text(
+        json.dumps(vanilla), encoding="utf-8"
+    )
+    json_path = layout.version_json_path("1.21.8")
+    backup = json_path.with_name(json_path.name + ".vanilla-backup")
+    original = json_path.read_bytes()
+    assert not backup.exists()
+
+    profile = {
+        "id": "fabric-loader-0.20.1-1.21.8",
+        "inheritsFrom": "1.21.8",
+        "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+        "arguments": {"jvm": [], "game": []},
+        "libraries": [],
+    }
+    monkeypatch.setattr(
+        install_loader, "latest_fabric_loader", lambda fetcher, mc: "0.20.1"
+    )
+    monkeypatch.setattr(
+        install_loader, "fetch_fabric_profile", lambda fetcher, mc, ver: dict(profile)
+    )
+    job = DownloadJob(
+        urls=["https://maven.fabricmc.net/x.jar"],
+        destination=tmp_path / "x.jar",
+        label="x.jar",
+    )
+    monkeypatch.setattr(install_loader, "_library_jobs", lambda *a, **k: [job])
+
+    class FailingFetcher:
+        def download_all(self, jobs, on_done=None, should_stop=None):
+            report = DownloadReport()
+            report.failures.append(("x.jar", "boom"))
+            return report
+
+    monkeypatch.setattr(install_loader, "_ensure_cache", lambda fetcher, layout: fetcher)
+    monkeypatch.setattr(install_loader, "_prefer_mirror", lambda fetcher: fetcher)
+    with pytest.raises(install_loader.LoaderInstallError):
+        install_loader.attach_fabric(layout, "1.21.8", fetcher=FailingFetcher())
+
+    assert json_path.read_bytes() == original
+    assert not backup.exists()
+    assert install_loader.fabric_attached(layout, "1.21.8") is False
+
+
+def test_run_installer_cancel_token_raises_cancelled(monkeypatch, tmp_path):
+    import io
+
+    from gelauncher.core.cancel import CancelToken, Cancelled
+    from gelauncher.core.install_loader import run_installer
+    from gelauncher.core.java import JavaRuntime
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdout = io.StringIO("")
+            self.killed = False
+
+        def poll(self):
+            return -9 if self.killed else None
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            return -9
+
+    monkeypatch.setattr(install_loader.subprocess, "Popen", lambda *a, **k: FakeProcess())
+    token = CancelToken()
+    token.cancel()
+    installer = tmp_path / "cancel-installer.jar"
+    installer.write_bytes(b"jar")
+    install_loader._VERIFIED_INSTALLERS.add(str(installer.resolve()))
+    java = JavaRuntime(path=tmp_path / "java.exe", version="17")
+    with pytest.raises(Cancelled) as excinfo:
+        run_installer(java, installer, [], cwd=tmp_path, cancel=token)
+    assert "is_set" not in str(excinfo.value)
+
+
+def test_resolve_loader_java_infers_java8_without_java_version(tmp_path, monkeypatch):
+    from gelauncher.core.java import JavaRuntime
+    from gelauncher.core.layout import GameLayout
+
+    layout = GameLayout(tmp_path / "mc")
+    json_path = layout.version_json_path("1.7.10")
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps({"id": "1.7.10"}), encoding="utf-8")
+
+    p8 = tmp_path / "jdk8" / "java.exe"
+    p21 = tmp_path / "jdk21" / "java.exe"
+    p25 = tmp_path / "jdk25" / "java.exe"
+    runtimes = {
+        str(p25): JavaRuntime(p25, "25.0.1"),
+        str(p21): JavaRuntime(p21, "21.0.5"),
+        str(p8): JavaRuntime(p8, "1.8.0_392"),
+    }
+    monkeypatch.setattr(
+        install_loader, "probe_java_cached", lambda candidate: runtimes.get(str(candidate))
+    )
+    chosen = install_loader._resolve_loader_java(
+        layout, "1.7.10", candidate_paths=[p25, p21, p8]
+    )
+    assert chosen.major == 8
+    assert chosen.path == p8

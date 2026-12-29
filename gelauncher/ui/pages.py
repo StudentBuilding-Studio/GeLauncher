@@ -81,10 +81,8 @@ class VersionsPage(Page):
             anchor="w",
             font=ctk.CTkFont(family="Microsoft YaHei UI", size=16, weight="bold"),
         ).grid(row=0, column=0, sticky="w")
+        # 保留属性兼容旧引用，不再在顶部重复展示路径
         self.dir_hint_var = tk.StringVar(value="")
-        label(header, muted=True, textvariable=self.dir_hint_var).grid(
-            row=0, column=1, sticky="w", padx=12
-        )
 
         body = tk.PanedWindow(
             self.list_frame,
@@ -98,12 +96,13 @@ class VersionsPage(Page):
         body.grid(row=1, column=0, sticky="nsew")
         self.list_frame.rowconfigure(1, weight=1)
         self._paned = body
+        theme.tag_surface(body, theme.BG)
 
         scale = getattr(self.app, "scale", 1.0)
         dir_card = self._build_dir_list(body)
-        versions = Card(body, "已安装的版本")
-        body.add(dir_card, minsize=int(190 * scale))
-        body.add(versions, minsize=int(340 * scale))
+        versions = Card(body, "已安装的版本", bg_color=theme.BG)
+        body.add(dir_card, minsize=int(260 * scale))
+        body.add(versions, minsize=int(360 * scale))
         self._pane_ready = False
         self._pane_job = None
         body.bind("<Configure>", self._on_pane_configure)
@@ -138,11 +137,12 @@ class VersionsPage(Page):
             columns=("version", "loader", "java"),
             headers=("实例", "版本", "加载器", "Java"),
             column_widths=(
-                int(260 * scale),
-                int(110 * scale),
+                int(240 * scale),
                 int(100 * scale),
-                int(80 * scale),
+                int(120 * scale),
+                int(70 * scale),
             ),
+            show_chevron=True,
             on_row=self.open,
         )
         self.tree.grid(row=1, column=0, sticky="nsew")
@@ -151,6 +151,13 @@ class VersionsPage(Page):
         """窗口尺寸稳定 250ms 后再定初始分隔位置。"""
         if getattr(self, "_pane_ready", False):
             return
+        try:
+            if self._paned.winfo_width() > 100:
+                self._init_pane()
+                if getattr(self, "_pane_ready", False):
+                    return
+        except tk.TclError:
+            pass
         if self._pane_job is not None:
             try:
                 self.after_cancel(self._pane_job)
@@ -159,7 +166,7 @@ class VersionsPage(Page):
         self._pane_job = self.after(250, self._init_pane)
 
     def _init_pane(self) -> None:
-        """目录列表默认占约 22%，之后用户可以拖动分隔条自己调。"""
+        """目录列表默认占约 29%，之后用户可以拖动分隔条自己调。"""
         self._pane_job = None
         if getattr(self, "_pane_ready", False):
             return
@@ -167,42 +174,84 @@ class VersionsPage(Page):
             width = self._paned.winfo_width()
             if width <= 100:
                 return
-            target = max(int(width * 0.22), int(180 * getattr(self.app, "scale", 1.0)))
-            self._paned.sash_place(0, min(target, int(width * 0.5)), 0)
+            target = max(int(width * 0.29), int(260 * getattr(self.app, "scale", 1.0)))
+            self._paned.sash_place(0, min(target, int(width * 0.48)), 0)
             self._pane_ready = True
         except tk.TclError:
             pass
+
+    def flush_lists(self) -> None:
+        for attr in ("tree", "dir_tree"):
+            widget = getattr(self, attr, None)
+            flush = getattr(widget, "flush_redraw", None)
+            if callable(flush):
+                try:
+                    flush()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _build_dir_list(self, parent):
         from gelauncher.ui.instance_list import InstanceList
         from gelauncher.ui.widgets import Card, button
 
-        card = Card(parent, "目录列表")
+        def _dir_header_actions(h):
+            box = ctk.CTkFrame(h, fg_color="transparent")
+            small_font = ctk.CTkFont(family="Microsoft YaHei UI", size=11)
+            button(box, "+ 添加", self._add_dir, width=56, height=26, font=small_font).pack(
+                side="left", padx=(0, 4)
+            )
+            button(
+                box, "浏览", self._open_selected_dir, width=44, height=26, font=small_font
+            ).pack(side="left", padx=(0, 4))
+            button(
+                box, "移除", self._remove_dir, width=44, height=26, font=small_font
+            ).pack(side="left")
+            return box
+
+        card = Card(
+            parent,
+            "游戏目录",
+            header_factory=_dir_header_actions,
+            bg_color=theme.BG,
+        )
         card.body.columnconfigure(0, weight=1)
         card.body.rowconfigure(0, weight=1)
 
         self.dir_tree = InstanceList(
             card.body,
             headers=("游戏目录",),
-            column_widths=(int(230 * getattr(self.app, "scale", 1.0)),),
+            column_widths=(int(260 * getattr(self.app, "scale", 1.0)),),
+            row_height=52,
+            radio=True,
+            subtitle_mode=True,
+            show_header=False,
             on_row=self._on_dir_row,
         )
         self.dir_tree.grid(row=0, column=0, sticky="nsew")
-
-        buttons = ctk.CTkFrame(card.body, fg_color="transparent")
-        buttons.grid(row=1, column=0, sticky="ew", pady=(8, 0))
-        buttons.columnconfigure(0, weight=1)
-        buttons.columnconfigure(1, weight=1)
-        button(buttons, "添加目录…", self._add_dir).grid(
-            row=0, column=0, sticky="ew", padx=(0, 3)
-        )
-        button(buttons, "打开目录", self._open_selected_dir).grid(
-            row=0, column=1, sticky="ew", padx=(3, 0)
-        )
-        button(card.body, "从列表移除", self._remove_dir).grid(
-            row=2, column=0, sticky="ew", pady=(6, 0)
-        )
         return card
+
+    def _on_dir_action(self, directory: str, action: str) -> None:
+        if action == "open":
+            self._open_dir_path(directory)
+        elif action == "remove":
+            self._remove_dir_path(directory)
+
+    def _open_dir_path(self, path: str) -> None:
+        import os
+
+        if not Path(path).is_dir():
+            messagebox.showwarning("目录不存在", path)
+            return
+        try:
+            os.startfile(path)  # noqa: S606
+        except OSError as exc:
+            messagebox.showerror("打不开目录", f"{path}\n{exc}")
+
+    def _remove_dir_path(self, directory: str) -> None:
+        if len(self.app.config.game_dirs) <= 1:
+            messagebox.showinfo("只有一个目录", "至少保留一个游戏目录")
+            return
+        self.app.remove_game_dir(directory)
 
     def refresh_dirs(self) -> None:
         self.dir_tree.delete(*self.dir_tree.get_children())
@@ -325,6 +374,15 @@ class VersionsPage(Page):
                 )
                 self.app.notify(f"{version_id} 的 JSON 有问题：{exc}")
                 continue
+            from gelauncher.core.install_loader import LOADER_LABELS, installed_loaders
+
+            loaders_map = installed_loaders(layout, version_id)
+            if loaders_map:
+                loader_disp = " + ".join(
+                    f"{LOADER_LABELS.get(k, k)} {v}".strip() for k, v in loaders_map.items()
+                )
+            else:
+                loader_disp = detect_loader(version)
             self.tree.insert(
                 "",
                 "end",
@@ -332,15 +390,12 @@ class VersionsPage(Page):
                 text=version_id,
                 values=(
                     layout.actual_version(version_id),
-                    detect_loader(version),
-                    version.java_version or "?",
+                    loader_disp,
+                    version.required_java_version() or "?",
                 ),
             )
             count += 1
-        env = current_env()
-        self.app.set_status(
-            f"{layout.root} · {env.os_name}/{env.arch} · 共 {count} 个实例"
-        )
+        self.app.set_status(f"共 {count} 个实例")
         # 刚装完的版本要能一眼看到：选中并滚到它
         if select and select in self.tree.get_children():
             self.tree.selection_set(select)
@@ -418,19 +473,20 @@ class VersionsPage(Page):
             nav_button.grid(row=index, column=0, sticky="ew", padx=8, pady=3)
             self._detail_nav_buttons[key] = nav_button
 
+        from gelauncher.ui.widgets import MemoryStatusBar, SmoothScrollFrame
+
         content = ctk.CTkFrame(body, fg_color="transparent")
         content.grid(row=0, column=1, sticky="nsew")
         content.columnconfigure(0, weight=1)
         content.rowconfigure(0, weight=1)
-        self._detail_sections: dict[str, ctk.CTkScrollableFrame] = {}
+        self._detail_sections: dict[str, SmoothScrollFrame] = {}
         for key in ("instance", "install", "browse", "manage"):
-            section = ctk.CTkScrollableFrame(content, fg_color="transparent", corner_radius=0)
+            section = SmoothScrollFrame(content)
             section.grid(row=0, column=0, sticky="nsew")
-            section.grid_remove()
             self._detail_sections[key] = section
 
         # ---------------- 实例设置：基本设置 ----------------
-        instance = self._detail_sections["instance"]
+        instance = self._detail_sections["instance"].body
         basic_card = Card(instance, "基本设置")
         basic_card.pack(fill="x", padx=4, pady=(0, 10))
 
@@ -443,10 +499,11 @@ class VersionsPage(Page):
                 variable=self.java_var,
                 values=[self.AUTO_JAVA, *self.app.java_choices()],
                 width=300,
+                readonly=True,
                 command=lambda _value: self._update_java_hint(),
             )
             self.java_combo.pack(side="left")
-            button(frame, "…", self._browse_java, width=38, height=30).pack(
+            button(frame, "浏览…", self._browse_java, width=68, height=30).pack(
                 side="left", padx=(6, 0)
             )
             button(frame, "检测", self._detect_java, width=68, height=30).pack(
@@ -463,6 +520,7 @@ class VersionsPage(Page):
             justify="left",
             wraplength=620,
             text_color=theme.MUTED,
+            bg_color=theme.CARD,
             font=ctk.CTkFont(family="Microsoft YaHei UI", size=11),
         )
         self.java_hint_label.pack(fill="x", padx=14, pady=(0, 6))
@@ -486,7 +544,9 @@ class VersionsPage(Page):
             ).pack(side="left", padx=(8, 0))
             return frame
 
-        self._section_row(basic_card.body, "游戏内存", "按需分配，建议 4–8 GB", _memory_control)
+        self._section_row(basic_card.body, "游戏内存", "", _memory_control)
+        self.memory_bar = MemoryStatusBar(basic_card.body, card_bg=True)
+        self.memory_bar.pack(fill="x", padx=14, pady=(0, 8))
 
         self.width_var = tk.StringVar()
         self.height_var = tk.StringVar()
@@ -593,42 +653,78 @@ class VersionsPage(Page):
                 ),
             )
 
-        # ---------------- 自动安装 ----------------
-        install = self._detail_sections["install"]
-        install_card = Card(install, "安装加载器")
+        # ---------------- 自动安装（可扩展加载器列表） ----------------
+        from gelauncher.core.install_loader import LOADER_LABELS, LOADER_ORDER
+
+        install = self._detail_sections["install"].body
+        def _loader_header(header):
+            self._loader_refresh_button = button(
+                header,
+                "↻ 刷新",
+                self._refresh_loader_support,
+                width=68,
+                height=26,
+                font=ctk.CTkFont(family="Microsoft YaHei UI", size=11),
+                bg_color=theme.CARD,
+            )
+            return self._loader_refresh_button
+
+        install_card = Card(install, "加载器管理", header_factory=_loader_header)
         install_card.pack(fill="x", padx=4, pady=(0, 10))
-        install_form = ctk.CTkFrame(install_card.body, fg_color="transparent")
-        install_form.pack(fill="x", padx=14, pady=6)
-        for column in range(3):
-            install_form.columnconfigure(column, weight=1)
-        self.fabric_button = button(
-            install_form, "装 Fabric", lambda: self._install_loader("fabric")
-        )
-        self.fabric_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        self.forge_button = button(
-            install_form, "装 Forge", lambda: self._install_loader("forge")
-        )
-        self.forge_button.grid(row=0, column=1, sticky="ew", padx=4)
-        self.neoforge_button = button(
-            install_form, "装 NeoForge", lambda: self._install_loader("neoforge")
-        )
-        self.neoforge_button.grid(row=0, column=2, sticky="ew", padx=(4, 0))
+        self._loader_status_vars: dict[str, tk.StringVar] = {}
+        self._loader_status_labels: dict[str, ctk.CTkLabel] = {}
+        self._loader_action_buttons: dict[str, ctk.CTkButton] = {}
+        self._loader_support_results: dict[str, object] = {}
+        self._loader_support_pending: set[str] = set()
+        self._loader_support_req_id: int = 0
+        self._loader_support_base_mc: str = ""
+
+        for kind in LOADER_ORDER:
+            row = tk.Frame(install_card.body, highlightthickness=0, bd=0)
+            row.pack(fill="x", padx=14, pady=7)
+            theme.tag_surface(row, theme.CARD)
+            left = tk.Frame(row, highlightthickness=0, bd=0)
+            left.pack(side="left", fill="x", expand=True)
+            theme.tag_surface(left, theme.CARD)
+            ctk.CTkLabel(
+                left,
+                text=LOADER_LABELS[kind],
+                anchor="w",
+                fg_color="transparent",
+                bg_color=theme.CARD,
+                font=ctk.CTkFont(family="Microsoft YaHei UI", size=13, weight="bold"),
+            ).pack(fill="x")
+            st_var = tk.StringVar(value="未安装")
+            st_lbl = ctk.CTkLabel(
+                left,
+                textvariable=st_var,
+                anchor="w",
+                fg_color="transparent",
+                bg_color=theme.CARD,
+                text_color=theme.MUTED,
+                font=ctk.CTkFont(family="Microsoft YaHei UI", size=11),
+            )
+            st_lbl.pack(fill="x", pady=(2, 0))
+            act_btn = button(
+                row,
+                "安装",
+                lambda k=kind: self._on_loader_row_action(k),
+                width=96,
+                height=32,
+                bg_color=theme.CARD,
+            )
+            act_btn.pack(side="right", padx=(14, 0))
+            self._loader_status_vars[kind] = st_var
+            self._loader_status_labels[kind] = st_lbl
+            self._loader_action_buttons[kind] = act_btn
+
+        # 保留既有属性名以兼容外部调用/测试
+        self.fabric_button = self._loader_action_buttons["fabric"]
+        self.forge_button = self._loader_action_buttons["forge"]
+        self.neoforge_button = self._loader_action_buttons["neoforge"]
 
         repair_card = Card(install, "维护")
         repair_card.pack(fill="x", padx=4, pady=(0, 10))
-
-        def _uninstall_control(row):
-            self.uninstall_loader_button = button(
-                row, "卸载加载器", self._uninstall_loader, width=110
-            )
-            return self.uninstall_loader_button
-
-        self._section_row(
-            repair_card.body,
-            "卸载加载器",
-            "把实例还原成原版（保留存档和 mods）",
-            _uninstall_control,
-        )
 
         def _repair_control(row):
             self.repair_button = button(row, "补全文件", self._repair, width=110)
@@ -642,7 +738,7 @@ class VersionsPage(Page):
         )
 
         # ---------------- 浏览 ----------------
-        browse = self._detail_sections["browse"]
+        browse = self._detail_sections["browse"].body
         browse_card = Card(browse, "打开目录")
         browse_card.pack(fill="x", padx=4, pady=(0, 10))
         browse_items = (
@@ -669,13 +765,16 @@ class VersionsPage(Page):
             )
 
         # ---------------- 管理 ----------------
-        manage = self._detail_sections["manage"]
+        manage = self._detail_sections["manage"].body
         manage_card = Card(manage, "危险操作")
         manage_card.pack(fill="x", padx=4, pady=(0, 10))
+        self.delete_hint_var = tk.StringVar(
+            value="永久删除整个版本目录，包括存档、模组、资源包、截图…（真的很久！）"
+        )
         self._section_row(
             manage_card.body,
             "删除实例",
-            "会删掉整个 versions/<实例> 目录，存档也会一起没，删之前先备份",
+            self.delete_hint_var,
             control_factory=lambda row: button(
                 row, "删除这个实例", self._delete_version, danger=True, width=140
             ),
@@ -695,23 +794,59 @@ class VersionsPage(Page):
         ):
             variable.trace_add("write", lambda *_: self._schedule_save())
         self.java_var.trace_add("write", lambda *_: self._update_java_hint())
+        self.memory_var.trace_add("write", lambda *_: self._update_memory_bar())
         self.priority_var.trace_add("write", lambda *_: self._schedule_save())
         self.log_window_var.trace_add("write", lambda *_: self._schedule_save())
+
+    def _parse_memory_mb(self) -> int:
+        try:
+            text = self.memory_var.get().strip()
+            return int(text) if text else int(self.app.config.max_memory_mb)
+        except ValueError:
+            return int(self.app.config.max_memory_mb)
+
+    def _update_memory_bar(self) -> None:
+        if hasattr(self, "memory_bar"):
+            self.memory_bar.update_allocated(self._parse_memory_mb())
+
+    def _on_loader_row_action(self, kind: str) -> None:
+        if not self.current:
+            return
+        from gelauncher.core.install_loader import installed_loaders
+
+        installed = installed_loaders(self.app.layout, self.current)
+        if kind in installed:
+            self._uninstall_loader()
+            return
+        if kind in self._loader_support_pending:
+            return
+        result = self._loader_support_results.get(kind)
+        if result is not None and getattr(result, "status", None) == "unsupported":
+            return
+        self._install_loader(kind)
 
     def _show_detail_section(self, name: str) -> None:
         if name not in self._detail_sections:
             return
-        for key, section in self._detail_sections.items():
-            if key == name:
-                section.grid()
-            else:
-                section.grid_remove()
-        for key, nav_button in self._detail_nav_buttons.items():
-            active = key == name
-            nav_button.configure(
-                fg_color=theme.ACCENT if active else "transparent",
-                text_color="#ffffff" if active else theme.TEXT,
-            )
+        if getattr(self, "_current_detail_section", None) == name:
+            return
+
+        def _apply() -> None:
+            self._current_detail_section = name
+            section = self._detail_sections[name]
+            section.tkraise()
+            section.scroll_to_top()
+            for key, nav_button in self._detail_nav_buttons.items():
+                active = key == name
+                nav_button.configure(
+                    fg_color=theme.ACCENT if active else "transparent",
+                    text_color="#ffffff" if active else theme.TEXT,
+                )
+
+        if self.detail_frame.winfo_ismapped() and hasattr(self.app, "transition"):
+            self.app.transition(_apply)
+        else:
+            _apply()
 
     def _reset_instance_settings(self) -> None:
         version_id = self.current
@@ -749,10 +884,17 @@ class VersionsPage(Page):
         self.memory_var.set(str(value))
 
     def show_list(self) -> None:
-        self.detail_frame.grid_remove()
-        self.list_frame.grid()
-        self.current = None
-        self.refresh()
+        def _apply() -> None:
+            self.list_frame.tkraise()
+            self.current = None
+            self._loader_support_req_id += 1
+            self._loader_support_pending.clear()
+            self.refresh()
+
+        if self.current is not None and hasattr(self.app, "transition"):
+            self.app.transition(_apply)
+        else:
+            _apply()
 
     def open(self, version_id: str) -> None:
         try:
@@ -766,7 +908,7 @@ class VersionsPage(Page):
         memory = settings.get("max_memory_mb")
         self.memory_var.set("" if memory in (None, "") else str(memory))
         java_path = str(settings.get("java_path") or "")
-        self._required_java = version.java_version
+        self._required_java = version.required_java_version()
         self.java_var.set(java_path or self.AUTO_JAVA)
         self.width_var.set("" if settings.get("width") in (None, "") else str(settings["width"]))
         self.height_var.set("" if settings.get("height") in (None, "") else str(settings["height"]))
@@ -788,36 +930,212 @@ class VersionsPage(Page):
             version.asset_index.id if version.asset_index else (version.assets or "?")
         )
         self.info_vars["库"].set(str(len(version.libraries)))
-        self.info_vars["隔离目录"].set(str(self.app.layout.version_dir(version_id)))
-        self.detail_status.set(
-            f"需要 Java {version.java_version}" if version.java_version else "未标注 Java 版本"
-        )
-        # 加载器是"装进现有版本"的：装过就禁用安装按钮，任何一个都可以卸载还原
-        from gelauncher.core.install_loader import LOADER_LABELS, loader_of
-
-        current_loader = loader_of(self.app.layout, version_id)
-        self.info_vars["加载器"].set(
-            LOADER_LABELS[current_loader] if current_loader else "原版"
-        )
-        for kind, button in (
-            ("fabric", self.fabric_button),
-            ("forge", self.forge_button),
-            ("neoforge", self.neoforge_button),
-        ):
-            label = LOADER_LABELS[kind]
-            installed = current_loader == kind
-            blocked = current_loader is not None and not installed
-            button.configure(
-                state="disabled" if installed or blocked else "normal",
-                text=f"已装 {label}" if installed else f"装 {label}",
+        version_dir_str = str(self.app.layout.version_dir(version_id))
+        self.info_vars["隔离目录"].set(version_dir_str)
+        if hasattr(self, "delete_hint_var"):
+            self.delete_hint_var.set(
+                f"永久删除整个版本目录 {version_dir_str}，包括存档、模组、资源包、截图…（真的很久！）"
             )
-        self.uninstall_loader_button.configure(state="normal" if current_loader else "disabled")
+        self.detail_status.set(
+            f"需要 Java {self._required_java}" if self._required_java else "未标注 Java 版本"
+        )
+        # 加载器列表状态：展示精确版本号 + 独立安装/卸载 + 兼容性检测
+        from gelauncher.core.install_loader import (
+            LOADER_LABELS,
+            installed_loaders,
+        )
+
+        installed_map = installed_loaders(self.app.layout, version_id)
+        if installed_map:
+            loader_summary = " + ".join(
+                f"{LOADER_LABELS.get(k, k)} {v}".strip() for k, v in installed_map.items()
+            )
+        else:
+            loader_summary = "原版"
+        self.info_vars["加载器"].set(loader_summary)
+        self._start_loader_support_check(force_refresh=False)
+
+        self.memory_bar.refresh_system(self._parse_memory_mb())
         self.refresh_java_choices()
         self._refresh_running_state()
         self._loading = False
 
-        self.list_frame.grid_remove()
-        self.detail_frame.grid()
+        def _reveal_detail() -> None:
+            self.detail_frame.tkraise()
+            for sec in self._detail_sections.values():
+                sec.scroll_to_top()
+
+        if hasattr(self.app, "transition"):
+            self.app.transition(_reveal_detail, text="加载实例详情…")
+        else:
+            _reveal_detail()
+
+    # ---------------------------------------------------------------- 加载器兼容性
+
+    def _start_loader_support_check(self, *, force_refresh: bool = False) -> None:
+        if not self.current:
+            return
+        from gelauncher.core.install_loader import LOADER_ORDER, installed_loaders
+
+        base = self.app.base_mc_version(self.current)
+        self._loader_support_base_mc = base
+        self._loader_support_req_id += 1
+        req_id = self._loader_support_req_id
+        installed_map = installed_loaders(self.app.layout, self.current)
+        source_mode = str(self.app.config.download_source or "auto")
+        self._loader_support_results = {}
+        self._loader_support_pending = set()
+        to_fetch: list[str] = []
+        for kind in LOADER_ORDER:
+            if kind in installed_map:
+                continue
+            cached = None
+            if not force_refresh:
+                cached = self.app.loader_support.peek(source_mode, kind, base)
+            if cached is not None:
+                self._loader_support_results[kind] = cached
+            else:
+                self._loader_support_pending.add(kind)
+                to_fetch.append(kind)
+        self._render_loader_rows()
+        if to_fetch:
+            self.app.check_loader_support_async(
+                self.current,
+                base,
+                kinds=to_fetch,
+                force_refresh=force_refresh,
+                request_id=req_id,
+            )
+
+    def _refresh_loader_support(self) -> None:
+        if self.current:
+            self._start_loader_support_check(force_refresh=True)
+
+    def _on_loader_support_result(
+        self,
+        version_id,
+        mc_version,
+        kind,
+        result,
+        request_id,
+        *,
+        force_refresh: bool = False,
+    ) -> None:
+        if (
+            version_id != self.current
+            or request_id != self._loader_support_req_id
+            or mc_version != self._loader_support_base_mc
+        ):
+            return
+        self._loader_support_pending.discard(kind)
+        self._loader_support_results[kind] = result
+        self._render_loader_rows()
+        if force_refresh and getattr(result, "stale", False):
+            self.app.set_status("刷新兼容列表失败，沿用本地缓存")
+
+    def _on_loader_support_preloaded(self) -> None:
+        if not self.current or not self._loader_support_pending:
+            return
+        from gelauncher.core.install_loader import LOADER_ORDER
+
+        source_mode = str(self.app.config.download_source or "auto")
+        changed = False
+        for kind in LOADER_ORDER:
+            if kind not in self._loader_support_pending:
+                continue
+            cached = self.app.loader_support.peek(
+                source_mode, kind, self._loader_support_base_mc
+            )
+            if cached is not None:
+                self._loader_support_results[kind] = cached
+                self._loader_support_pending.discard(kind)
+                changed = True
+        if changed:
+            self._render_loader_rows()
+
+    def _render_loader_rows(self) -> None:
+        if not self.current:
+            return
+        from gelauncher.core.install_loader import (
+            LOADER_LABELS,
+            LOADER_ORDER,
+            installed_loaders,
+            loaders_conflict,
+        )
+
+        installed_map = installed_loaders(self.app.layout, self.current)
+        base = self._loader_support_base_mc or self.app.base_mc_version(self.current)
+        disabled_colors = {
+            "fg_color": ("#f3f4f6", "#2b2f36"),
+            "hover_color": ("#e5e7eb", "#363b43"),
+            "text_color": theme.MUTED,
+        }
+        for kind in LOADER_ORDER:
+            btn = self._loader_action_buttons[kind]
+            st_var = self._loader_status_vars[kind]
+            st_lbl = self._loader_status_labels[kind]
+            if kind in installed_map:
+                ver = installed_map[kind]
+                st_var.set(f"已安装 · {ver}" if ver else "已安装")
+                st_lbl.configure(text_color=("#16a34a", "#4ade80"))
+                btn.configure(
+                    state="normal",
+                    text="卸载",
+                    fg_color="#dc2626",
+                    hover_color="#b91c1c",
+                    text_color="#ffffff",
+                )
+                continue
+            result = self._loader_support_results.get(kind)
+            status = getattr(result, "status", None) if result is not None else None
+            if status == "unsupported":
+                st_var.set(f"不支持 MC {base}")
+                st_lbl.configure(text_color=theme.MUTED)
+                btn.configure(state="disabled", text="不支持", **disabled_colors)
+                continue
+            if kind in self._loader_support_pending:
+                st_var.set("正在检测当前版本兼容性…")
+                st_lbl.configure(text_color=theme.MUTED)
+                btn.configure(state="disabled", text="检测中…", **disabled_colors)
+                continue
+            conflicts = [
+                LOADER_LABELS.get(other, other)
+                for other in installed_map
+                if loaders_conflict(kind, other)
+            ]
+            if conflicts:
+                st_var.set(
+                    f"与已安装的 {' / '.join(conflicts)} 冲突，需先卸载"
+                )
+                st_lbl.configure(text_color=("#d97706", "#fbbf24"))
+                btn.configure(state="disabled", text="冲突", **disabled_colors)
+                continue
+            if status == "unknown":
+                st_var.set("未能获取兼容列表（仍可尝试安装）")
+                st_lbl.configure(text_color=("#d97706", "#fbbf24"))
+                btn.configure(
+                    state="normal",
+                    text="安装",
+                    fg_color=theme.ACCENT,
+                    hover_color=theme.ACCENT_HOVER,
+                    text_color="#ffffff",
+                )
+                continue
+            st_var.set("未安装")
+            st_lbl.configure(text_color=theme.MUTED)
+            btn.configure(
+                state="normal",
+                text="安装",
+                fg_color=theme.ACCENT,
+                hover_color=theme.ACCENT_HOVER,
+                text_color="#ffffff",
+            )
+        refresh_btn = getattr(self, "_loader_refresh_button", None)
+        if refresh_btn is not None:
+            if self._loader_support_pending:
+                refresh_btn.configure(state="disabled", text="检测中…")
+            else:
+                refresh_btn.configure(state="normal", text="↻ 刷新")
 
     # ---------------------------------------------------------------- 即时保存
 
@@ -933,7 +1251,11 @@ class VersionsPage(Page):
                 threading.Thread(target=warm, daemon=True).start()
             return
 
-        from gelauncher.core.java import choose_java, probe_java_cached
+        from gelauncher.core.java import (
+            choose_java,
+            java_major_compatible,
+            probe_java_cached,
+        )
 
         color = "#666"
         if not value or value == self.AUTO_JAVA:
@@ -956,8 +1278,13 @@ class VersionsPage(Page):
             if runtime is None:
                 text = f"手动指定：{value}（跑不起来）"
                 color = "#b00020"
-            elif required is not None and runtime.major < required:
-                text = f"手动指定：Java {runtime.major} 低于该版本要求的 {required}，可能启动失败"
+            elif required is not None and not java_major_compatible(
+                required, runtime.major
+            ):
+                if required <= 8:
+                    text = f"手动指定：Java {runtime.major} 太新，该版本需要 Java 8，可能启动失败"
+                else:
+                    text = f"手动指定：Java {runtime.major} 低于该版本要求的 {required}，可能启动失败"
                 color = "#b00020"
             else:
                 text = f"手动指定：Java {runtime.major}（{runtime.path}）"
@@ -1053,72 +1380,61 @@ class AccountsPage(Page):
         import customtkinter as ctk
 
         from gelauncher.ui.instance_list import InstanceList
-        from gelauncher.ui.widgets import Card, button, label
+        from gelauncher.ui.widgets import Card, DropdownButton, button
 
         super().__init__(parent, app)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
         self._entries: dict[str, dict] = {}
+        self._uuids: dict[str, str] = {}
+        self._dropdown = None
 
         from gelauncher.ui import theme
 
         header = ctk.CTkFrame(self, fg_color=theme.BG)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        header.columnconfigure(1, weight=1)
+        header.columnconfigure(0, weight=1)
         ctk.CTkLabel(
             header,
             text="账号",
             anchor="w",
             font=ctk.CTkFont(family="Microsoft YaHei UI", size=16, weight="bold"),
         ).grid(row=0, column=0, sticky="w")
+        # 保留变量兼容测试，不再在右上角冗余显示
         self.current_var = tk.StringVar(value="")
-        label(header, muted=True, textvariable=self.current_var).grid(
-            row=0, column=1, sticky="e"
+        self.add_button = DropdownButton(
+            header,
+            "+ 添加账号",
+            items=[
+                ("微软正版账号…", self.add_microsoft),
+                ("离线账号…", self.add_offline),
+            ],
+            accent=True,
+            width=136,
+            height=34,
         )
+        self.add_button.grid(row=0, column=1, sticky="e")
 
-        body = ctk.CTkFrame(self, fg_color=theme.BG)
-        body.grid(row=1, column=0, sticky="nsew")
-        body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, weight=0, minsize=270)
-        body.rowconfigure(0, weight=1)
-
-        list_card = Card(body, "已添加的账号（● 表示当前）")
-        list_card.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        list_card = Card(self, "已添加的账号")
+        list_card.grid(row=1, column=0, sticky="nsew")
         list_card.body.rowconfigure(0, weight=1)
+        list_card.body.columnconfigure(0, weight=1)
         self.tree = InstanceList(
             list_card.body,
             headers=("账号", "类型", "UUID"),
-            column_widths=(300, 90, 340),
-            on_row=lambda _iid: None,
+            column_widths=(220, 84, 300),
+            row_height=46,
+            radio=True,
+            mono_columns=(1,),
+            actions=(("copy", "复制 UUID", "normal"), ("delete", "删除", "danger")),
+            on_row=self._on_account_row,
+            on_action=self._on_account_action,
             on_double=lambda _iid: self.use_selected(),
         )
         self.tree.grid(row=0, column=0, sticky="nsew")
 
-        actions = Card(body, "操作")
-        actions.grid(row=0, column=1, sticky="nsew")
-        self.add_button = button(actions.body, "添加账号 ▾", self._popup_add_menu, accent=True)
-        self.add_button.grid(row=0, column=0, sticky="ew")
-        button(actions.body, "设为当前账号", self.use_selected).grid(
-            row=1, column=0, sticky="ew", pady=(8, 0)
-        )
-        button(actions.body, "删除选中账号", self.remove_selected, danger=True).grid(
-            row=2, column=0, sticky="ew", pady=(6, 0)
-        )
-
-        self._add_menu = tk.Menu(self, tearoff=False)
-        self._add_menu.add_command(label="微软账号…", command=self.add_microsoft)
-        self._add_menu.add_command(label="离线账号…", command=self.add_offline)
-
     def _popup_add_menu(self) -> None:
-        try:
-            x = self.add_button.winfo_rootx()
-            y = self.add_button.winfo_rooty() + self.add_button.winfo_height()
-            self._add_menu.tk_popup(x, y)
-        finally:
-            try:
-                self._add_menu.grab_release()
-            except tk.TclError:
-                pass
+        self.add_button.toggle_menu()
 
     # ------------------------------------------------------------------
 
@@ -1126,25 +1442,29 @@ class AccountsPage(Page):
         self.refresh()
 
     def refresh(self) -> None:
+        from gelauncher.core.command import Account
+
         for item in self.tree.get_children():
             self.tree.delete(item)
         self._entries.clear()
+        self._uuids.clear()
 
         config = self.app.config
         current = config.current_account()
         for entry in config.account_entries():
             key = f"{entry['kind']}|{entry['name']}"
             self._entries[key] = entry
-            is_current = (
-                entry["kind"] == current["kind"] and entry["name"] == current["name"]
-            )
-            uuid_text = entry["uuid"] or "（离线 UUID 由名字算出）"
+            raw_uuid = str(entry.get("uuid") or "").strip()
+            if not raw_uuid and entry["kind"] != "msa":
+                raw_uuid = Account.offline(entry["name"]).resolved_uuid
+            uuid_hex = (raw_uuid or "").replace("-", "")
+            self._uuids[key] = uuid_hex
             self.tree.insert(
                 "",
                 "end",
                 iid=key,
-                text=("● " if is_current else "") + entry["name"],
-                values=(entry["detail"], uuid_text),
+                text=entry["name"],
+                values=(entry["detail"], uuid_hex),
             )
         config_kind = "微软账号" if current["kind"] == "msa" else "离线账号"
         self.current_var.set(f"当前：{current['name']}（{config_kind}）")
@@ -1152,6 +1472,44 @@ class AccountsPage(Page):
             if entry["kind"] == current["kind"] and entry["name"] == current["name"]:
                 self.tree.selection_set(key)
                 self.tree.see(key)
+
+    def flush_lists(self) -> None:
+        widget = getattr(self, "tree", None)
+        flush = getattr(widget, "flush_redraw", None)
+        if callable(flush):
+            try:
+                flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_account_row(self, iid: str) -> None:
+        entry = self._entries.get(iid)
+        if entry is None:
+            return
+        current = self.app.config.current_account()
+        if entry["kind"] == current["kind"] and entry["name"] == current["name"]:
+            return
+        if not self.app.config.select_account(entry["name"], entry["kind"]):
+            return
+        self.app.config.save()
+        self.refresh()
+        self.app.set_status(f"当前账号：{entry['name']}")
+
+    def _on_account_action(self, iid: str, action: str) -> None:
+        entry = self._entries.get(iid)
+        if entry is None:
+            return
+        if action == "copy":
+            uuid_hex = self._uuids.get(iid, "")
+            if uuid_hex:
+                try:
+                    self.clipboard_clear()
+                    self.clipboard_append(uuid_hex)
+                except tk.TclError:
+                    pass
+                self.app.set_status(f"已复制 {entry['name']} 的 UUID")
+        elif action == "delete":
+            self._remove_entry(entry)
 
     def _selected_entry(self) -> dict | None:
         selection = self.tree.selection()
@@ -1173,7 +1531,7 @@ class AccountsPage(Page):
             return
         self.app.config.save()
         self.refresh()
-        self.app.set_status(f"已添加离线账号 {name}，并设为当前账号")
+        self.app.set_status(f"已添加离线账号 {name}")
 
     def add_microsoft(self) -> None:
         from gelauncher.ui.msa_login import login_microsoft
@@ -1204,10 +1562,7 @@ class AccountsPage(Page):
         self.refresh()
         self.app.set_status(f"当前账号：{entry['name']}")
 
-    def remove_selected(self) -> None:
-        entry = self._selected_entry()
-        if entry is None:
-            return
+    def _remove_entry(self, entry: dict) -> None:
         name = entry["name"]
         kind = entry["kind"]
         label_text = "微软账号" if kind == "msa" else "离线账号"
@@ -1227,6 +1582,12 @@ class AccountsPage(Page):
         self.app.config.save()
         self.refresh()
         self.app.set_status(f"已删除{label_text} {name}")
+
+    def remove_selected(self) -> None:
+        entry = self._selected_entry()
+        if entry is None:
+            return
+        self._remove_entry(entry)
 
 
 # --------------------------------------------------------------------------- #
@@ -1285,19 +1646,20 @@ class SettingsPage(Page):
             nav_button.grid(row=index, column=0, sticky="ew", padx=8, pady=3)
             self._setting_nav_buttons[key] = nav_button
 
+        from gelauncher.ui.widgets import Card, MemoryStatusBar, SmoothScrollFrame
+
         content = ctk.CTkFrame(body, fg_color="transparent")
         content.grid(row=0, column=1, sticky="nsew")
         content.columnconfigure(0, weight=1)
         content.rowconfigure(0, weight=1)
-        self._setting_sections: dict[str, ctk.CTkScrollableFrame] = {}
+        self._setting_sections: dict[str, SmoothScrollFrame] = {}
         for key in ("general", "appearance", "env", "about"):
-            section = ctk.CTkScrollableFrame(content, fg_color="transparent", corner_radius=0)
+            section = SmoothScrollFrame(content)
             section.grid(row=0, column=0, sticky="nsew")
-            section.grid_remove()
             self._setting_sections[key] = section
 
         # 常规
-        general = self._setting_sections["general"]
+        general = self._setting_sections["general"].body
         basic_card = Card(general, "基本设置（默认值）")
         basic_card.pack(fill="x", padx=4, pady=(0, 10))
 
@@ -1312,9 +1674,10 @@ class SettingsPage(Page):
                 variable=self.java_var,
                 values=[self.AUTO_JAVA, *self.app.java_choices()],
                 width=300,
+                readonly=True,
             )
             self.java_combo.pack(side="left")
-            button(frame, "…", self.browse_java, width=38, height=30).pack(
+            button(frame, "浏览…", self.browse_java, width=68, height=30).pack(
                 side="left", padx=(6, 0)
             )
             button(frame, "检测", self.detect_java, width=68, height=30).pack(
@@ -1331,6 +1694,7 @@ class SettingsPage(Page):
             anchor="w",
             justify="left",
             text_color=theme.MUTED,
+            bg_color=theme.CARD,
             wraplength=620,
             font=ctk.CTkFont(family="Microsoft YaHei UI", size=11),
         )
@@ -1366,7 +1730,9 @@ class SettingsPage(Page):
             ).pack(side="left", padx=(8, 0))
             return frame
 
-        self._row(basic_card.body, "游戏内存", "按需分配，建议 4–8 GB", _memory_control)
+        self._row(basic_card.body, "游戏内存", "", _memory_control)
+        self.memory_bar = MemoryStatusBar(basic_card.body, card_bg=True)
+        self.memory_bar.pack(fill="x", padx=14, pady=(0, 8))
 
         self.default_width_var = tk.StringVar()
         self.default_height_var = tk.StringVar()
@@ -1434,9 +1800,11 @@ class SettingsPage(Page):
 
         other_card = Card(general, "其它")
         other_card.pack(fill="x", padx=4, pady=(0, 10))
-        from gelauncher.core.net import SOURCE_MODE_LABELS, SOURCE_MODES
-
-        self.source_labels = {SOURCE_MODE_LABELS[mode]: mode for mode in SOURCE_MODES}
+        self.source_labels = {
+            "自动（官方优先 + 镜像兜底）": "auto",
+            "仅官方（Mojang）": "official",
+            "仅镜像（BMCLAPI）": "mirror",
+        }
         self.source_var = tk.StringVar()
 
         def _source_control(row):
@@ -1446,12 +1814,12 @@ class SettingsPage(Page):
                 row,
                 variable=self.source_var,
                 values=list(self.source_labels),
-                width=300,
+                width=260,
                 readonly=True,
             )
             return self.source_combo
 
-        self._row(other_card.body, "下载源", "自动 = 官方优先，慢/不通时切镜像", _source_control)
+        self._row(other_card.body, "下载源", "", _source_control)
 
         def _reset_control(row):
             from gelauncher.ui.widgets import button
@@ -1466,7 +1834,7 @@ class SettingsPage(Page):
         )
 
         # 外观
-        appearance = self._setting_sections["appearance"]
+        appearance = self._setting_sections["appearance"].body
         appearance_card = Card(appearance, "主题")
         appearance_card.pack(fill="x", padx=4, pady=(0, 10))
         from gelauncher.ui import theme as theme_module
@@ -1496,7 +1864,7 @@ class SettingsPage(Page):
         self._row(appearance_card.body, "主题色", "跟随系统会随 Windows 深色模式自动切换", _appearance_control)
 
         # 环境
-        env = self._setting_sections["env"]
+        env = self._setting_sections["env"].body
         env_card = Card(env, "环境")
         env_card.pack(fill="x", padx=4, pady=(0, 10))
 
@@ -1547,6 +1915,7 @@ class SettingsPage(Page):
             anchor="w",
             justify="left",
             text_color=theme.MUTED,
+            bg_color=theme.CARD,
             wraplength=760,
             font=ctk.CTkFont(family="Microsoft YaHei UI", size=12),
         )
@@ -1560,8 +1929,41 @@ class SettingsPage(Page):
 
         env_card.body.bind("<Configure>", _refit_env, add="+")
 
+        from gelauncher.config import config_dir
+        from gelauncher.ui.widgets import button as _btn
+
+        diag_card = Card(env, "诊断与目录")
+        diag_card.pack(fill="x", padx=4, pady=(0, 10))
+        self.env_logs_dir_var = tk.StringVar(value=str(self.app.layout.root / "logs"))
+        self.env_config_dir_var = tk.StringVar(value=str(config_dir()))
+
+        def _open_app_log_control(row):
+            self.open_app_log_button = _btn(
+                row, "打开", self._open_app_log, width=80
+            )
+            return self.open_app_log_button
+
+        self._row(
+            diag_card.body,
+            "日志窗口",
+            "查看启动器自身运行、检测与报错日志",
+            _open_app_log_control,
+        )
+        self._row(
+            diag_card.body,
+            "日志目录",
+            self.env_logs_dir_var,
+            lambda row: _btn(row, "浏览", self._open_logs_dir, width=80),
+        )
+        self._row(
+            diag_card.body,
+            "配置目录",
+            self.env_config_dir_var,
+            lambda row: _btn(row, "浏览", self._open_config_dir, width=80),
+        )
+
         # 关于
-        about = self._setting_sections["about"]
+        about = self._setting_sections["about"].body
         about_card = Card(about, "关于")
         about_card.pack(fill="x", padx=4, pady=(0, 10))
         self._row(
@@ -1575,10 +1977,55 @@ class SettingsPage(Page):
                 font=ctk.CTkFont(family="Microsoft YaHei UI", size=12, weight="bold"),
             ),
         )
+        self.auto_check_update_var = tk.BooleanVar(
+            value=bool(self.app.config.auto_check_update)
+        )
+        self._row(
+            about_card.body,
+            "自动检查更新",
+            "启动器打开后在后台静默检查新版本（失败不打扰）",
+            lambda row: ctk.CTkSwitch(
+                row, text="", variable=self.auto_check_update_var
+            ),
+        )
+        self.update_status_var = tk.StringVar(
+            value="国内优先从 CNB 镜像检查，失败自动切换 GitHub"
+        )
+
+        def _check_update_control(row):
+            self.check_update_button = _btn(
+                row, "检查更新", self._check_update, width=100
+            )
+            return self.check_update_button
+
+        self._row(
+            about_card.body,
+            "软件更新",
+            self.update_status_var,
+            _check_update_control,
+        )
+
+        def _cnb_repo_control(row):
+            return _btn(
+                row, "打开 CNB 仓库", self._open_cnb_repo, width=130
+            )
+
+        self._row(
+            about_card.body,
+            "CNB 国内镜像",
+            "https://cnb.cool/studentbuilding-studio/GeLauncher",
+            _cnb_repo_control,
+        )
+        import os as _os
         import sys
         from pathlib import Path as _Path
 
-        program = _Path(sys.executable) if getattr(sys, "frozen", False) else _Path.cwd()
+        if "__compiled__" in globals():
+            program = _Path(_os.environ.get("NUITKA_ONEFILE_BINARY") or sys.argv[0]).resolve()
+        elif getattr(sys, "frozen", False):
+            program = _Path(sys.executable)
+        else:
+            program = _Path.cwd()
         self._row(
             about_card.body,
             "程序位置",
@@ -1624,23 +2071,44 @@ class SettingsPage(Page):
             self.default_priority_var,
         ):
             variable.trace_add("write", lambda *_: self._schedule_save())
+        self.memory_var.trace_add("write", lambda *_: self._update_memory_bar())
         self.log_window_var.trace_add("write", lambda *_: self._schedule_save())
         self.source_var.trace_add("write", lambda *_: self._schedule_save())
+        self.auto_check_update_var.trace_add(
+            "write", lambda *_: self._schedule_save()
+        )
+
+    def _update_memory_bar(self) -> None:
+        if not hasattr(self, "memory_bar"):
+            return
+        try:
+            mb = int(self.memory_var.get().strip() or self.app.config.max_memory_mb)
+        except ValueError:
+            mb = int(self.app.config.max_memory_mb)
+        self.memory_bar.update_allocated(mb)
 
     def _show_section(self, name: str) -> None:
         if name not in self._setting_sections:
             return
-        for key, section in self._setting_sections.items():
-            if key == name:
-                section.grid()
-            else:
-                section.grid_remove()
-        for key, nav_button in self._setting_nav_buttons.items():
-            active = key == name
-            nav_button.configure(
-                fg_color=theme.ACCENT if active else "transparent",
-                text_color="#ffffff" if active else theme.TEXT,
-            )
+        if getattr(self, "_current_setting_section", None) == name:
+            return
+
+        def _apply() -> None:
+            self._current_setting_section = name
+            section = self._setting_sections[name]
+            section.tkraise()
+            section.scroll_to_top()
+            for key, nav_button in self._setting_nav_buttons.items():
+                active = key == name
+                nav_button.configure(
+                    fg_color=theme.ACCENT if active else "transparent",
+                    text_color="#ffffff" if active else theme.TEXT,
+                )
+
+        if self.winfo_ismapped() and hasattr(self.app, "transition"):
+            self.app.transition(_apply)
+        else:
+            _apply()
 
     def __init__(self, parent: tk.Misc, app) -> None:
         super().__init__(parent, app)
@@ -1652,6 +2120,7 @@ class SettingsPage(Page):
         self.memory_var.set(str(config.max_memory_mb))
         self.java_var.set(config.java_path or self.AUTO_JAVA)
         self.log_window_var.set(bool(config.show_log_window))
+        self.auto_check_update_var.set(bool(config.auto_check_update))
         source = next(
             (text for text, mode in self.source_labels.items() if mode == config.download_source),
             next(iter(self.source_labels)),
@@ -1679,12 +2148,35 @@ class SettingsPage(Page):
         )
         self.default_priority_var.set(priority_label)
         self._loading = False
+        self.memory_bar.refresh_system(int(config.max_memory_mb))
         self.refresh_java_choices()
         env = current_env()
         self.env_system_var.set(f"{env.os_name} / {env.arch}")
         self.env_dir_var.set(str(self.app.layout.root))
-        if not getattr(self.app, "detected_javas", []):
+        if hasattr(self, "env_logs_dir_var"):
+            self.env_logs_dir_var.set(str(self.app.layout.root / "logs"))
+        if not getattr(self.app, "detected_javas", []) and not self.app.busy:
             self.app.detect_java()
+
+    def _open_folder_ensure(self, folder: Path, title: str) -> None:
+        import os
+
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))  # noqa: S606
+        except OSError as exc:
+            messagebox.showerror(f"打不开{title}", f"{folder}\n{exc}")
+
+    def _open_logs_dir(self) -> None:
+        self._open_folder_ensure(self.app.layout.root / "logs", "日志目录")
+
+    def _open_config_dir(self) -> None:
+        from gelauncher.config import config_dir
+
+        self._open_folder_ensure(config_dir(), "配置目录")
+
+    def _open_app_log(self) -> None:
+        self.app.open_app_log_window()
 
     def _step_memory(self, delta: int) -> None:
         try:
@@ -1735,6 +2227,7 @@ class SettingsPage(Page):
             return
         defaults = ConfigClass()
         config = self.app.config
+        prev_source = config.download_source
         for field in (
             "max_memory_mb",
             "java_path",
@@ -1745,9 +2238,15 @@ class SettingsPage(Page):
             "height",
             "jvm_args",
             "process_priority",
+            "auto_check_update",
         ):
             setattr(config, field, getattr(defaults, field))
         config.save()
+        if (
+            config.download_source != prev_source
+            and hasattr(self.app, "on_download_source_changed")
+        ):
+            self.app.on_download_source_changed()
         theme.set_mode(config.appearance)
         self.on_show()
         self.app.set_status("默认设置已恢复")
@@ -1760,6 +2259,32 @@ class SettingsPage(Page):
             webbrowser.open(url)
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("打不开浏览器", f"{url}\n{exc}")
+
+    def _open_cnb_repo(self) -> None:
+        import webbrowser
+
+        url = "https://cnb.cool/studentbuilding-studio/GeLauncher"
+        try:
+            webbrowser.open(url)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("打不开浏览器", f"{url}\n{exc}")
+
+    def _check_update(self) -> None:
+        check = getattr(self.app, "check_for_updates_async", None)
+        if callable(check):
+            check(manual=True)
+
+    def set_update_status(self, text: str, *, checking: bool = False) -> None:
+        self.update_status_var.set(text)
+        button = getattr(self, "check_update_button", None)
+        if button is not None:
+            try:
+                button.configure(
+                    state="disabled" if checking else "normal",
+                    text="检查中…" if checking else "检查更新",
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     def _apply_appearance(self, _value=None) -> None:
         from gelauncher.ui import theme
@@ -1795,6 +2320,8 @@ class SettingsPage(Page):
         elif java_value or config.java_path:
             config.java_path = java_value
         config.show_log_window = bool(self.log_window_var.get())
+        config.auto_check_update = bool(self.auto_check_update_var.get())
+        prev_source = config.download_source
         config.download_source = self.source_labels.get(self.source_var.get(), "auto")
         config.appearance = self.appearance_labels.get(
             self.appearance_var.get(), config.appearance
@@ -1814,3 +2341,8 @@ class SettingsPage(Page):
             self.default_priority_var.get(), "normal"
         )
         config.save()
+        if (
+            config.download_source != prev_source
+            and hasattr(self.app, "on_download_source_changed")
+        ):
+            self.app.on_download_source_changed()

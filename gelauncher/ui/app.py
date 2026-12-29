@@ -20,16 +20,30 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 from gelauncher import __version__
-from gelauncher.config import Config
-from gelauncher.core import microsoft
+from gelauncher.config import (
+    Config,
+    app_log_path,
+    app_logs_dir,
+    config_dir,
+    meta_cache_dir,
+    updates_dir,
+)
+from gelauncher.core.app_log import AppLogger
+from gelauncher.core import microsoft, updater
 from gelauncher.core.command import Account
-from gelauncher.core.install_loader import install_forge  # noqa: F401  （install_forge 仍被旧代码引用）
+from gelauncher.core.install_loader import (  # noqa: F401  （install_forge 仍被旧代码引用）
+    LOADER_ORDER,
+    LoaderSupportCache,
+    install_forge,
+)
 from gelauncher.core.install_vanilla import install_version
 from gelauncher.core.java import installed_javas
 from gelauncher.core.launch import redact_command, LaunchOptions, prepare, run
 from gelauncher.core.layout import GameLayout
 from gelauncher.ui.log_window import LogWindow
 from gelauncher.ui.pages import AccountsPage, SettingsPage, VersionsPage
+from gelauncher.ui import single_instance
+from gelauncher.ui.update_dialog import UpdateDialog
 
 NAV_ITEMS = (
     ("versions", "版本", "📦"),
@@ -46,6 +60,14 @@ class LauncherApp:
         self.config.add_game_dir(str(config.game_dir_path()))
         self.layout = GameLayout(config.game_dir_path())
         self.messages: queue.Queue[tuple] = queue.Queue()
+        self.app_logger = AppLogger(app_log_path())
+        self.app_log_window: LogWindow | None = None
+        self.log_app(
+            f"启动 Ge 启动器 {__version__}：配置目录={config_dir()}，"
+            f"游戏目录={self.layout.root}，下载源={config.download_source}，"
+            f"外观={config.appearance}"
+        )
+        self.loader_support = LoaderSupportCache()
         self.busy = False
         self.processes: dict[str, object] = {}
         self.log_windows: dict[str, LogWindow] = {}
@@ -53,12 +75,20 @@ class LauncherApp:
         self.task_window: LogWindow | None = None
         self.crash_log = self.layout.root / "logs" / "gelauncher-ui-crash.log"
         self.nav_buttons: dict[str, object] = {}
+        self._update_checking = False
+        self._update_dialog = None
 
-        self.status_var = tk.StringVar(value="就绪")
+        self.status_var = tk.StringVar(value="")
+        self._transition_job = None
+        self._transition_pump_job = None
+        self._transition_hide_job = None
+        self._needs_reveal_refresh = False
         self.root.report_callback_exception = self._on_callback_exception
+        self.root.bind("<Map>", self._on_root_map, add="+")
         from gelauncher.ui import theme
         from gelauncher.ui.dpi import apply_tk_scaling, system_dpi
 
+        theme.register_root(self.root)
         theme.set_initial(config.appearance)
         if theme.is_ctk(self.root):
             self.scale = system_dpi() / 96.0
@@ -69,10 +99,16 @@ class LauncherApp:
         self._setup_style()
         self._build()
         self._restore_geometry()
-        self.show_page("versions")
+        self.show_page("versions", animate=False)
         self.root.after(300, self._preload)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(80, self._poll)
+        if not getattr(self, "_updates_disabled", False):
+            self.root.after(1500, self._cleanup_updates_async)
+            if self.config.auto_check_update:
+                self.root.after(
+                    2500, lambda: self.check_for_updates_async(manual=False)
+                )
 
     # ---------------------------------------------------------------- 外观
 
@@ -103,6 +139,10 @@ class LauncherApp:
 
         scale = getattr(self, "scale", 1.0)
         if theme.is_ctk(self.root):
+            try:
+                self.root.configure(fg_color=theme.BG)
+            except Exception:  # noqa: BLE001
+                pass
             self.root.minsize(920, 560)
         else:
             self.root.minsize(int(920 * scale), int(560 * scale))
@@ -118,7 +158,9 @@ class LauncherApp:
         # 去掉系统标题栏（保留窗口边框，仍可缩放/贴边分屏）
         self.root.after(30, lambda: hide_native_titlebar(self.root))
 
-        sidebar = ctk.CTkFrame(self.root, corner_radius=0, width=150)
+        sidebar = ctk.CTkFrame(
+            self.root, corner_radius=0, width=150, fg_color=theme.SIDEBAR
+        )
         sidebar.grid(row=1, column=0, sticky="ns")
         sidebar.grid_propagate(False)
         sidebar.columnconfigure(0, weight=1)
@@ -161,10 +203,13 @@ class LauncherApp:
             "accounts": AccountsPage(self.content, self),
             "settings": SettingsPage(self.content, self),
         }
+        # 全部预排在同一个网格格子里，切页直接 tkraise() + WM_SETREDRAW，不再反复 grid_remove/grid 拆装 HWND
         for page in self.pages.values():
             page.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
-            page.grid_remove()
 
+        from gelauncher.ui.widgets import LoadingOverlay
+
+        self._overlay = LoadingOverlay(self.content, text="加载中…")
         self.current_page = ""
         self._launching = False
         self._selected_java: Path | None = None
@@ -201,6 +246,288 @@ class LauncherApp:
                     pass
 
         threading.Thread(target=work, daemon=True).start()
+        self.preload_loader_support()
+        self.preload_vanilla_manifest()
+
+    def preload_vanilla_manifest(self) -> None:
+        """后台预热原版版本列表的磁盘缓存，失败静默。"""
+        def work() -> None:
+            try:
+                from gelauncher.core.install_vanilla import fetch_manifest
+
+                fetch_manifest(self.make_meta_fetcher(), ttl=600, allow_stale=True)
+            except Exception as exc:  # noqa: BLE001 - 预热失败不影响启动
+                self.log_app(
+                    f"预热原版版本列表失败：{exc}", level="WARN", scope="meta"
+                )
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def preload_loader_support(self) -> None:
+        """后台预热加载器兼容版本目录（不阻塞界面启动）。"""
+        try:
+            source_mode = str(self.config.download_source or "auto")
+            fetcher = self.make_meta_fetcher()
+        except Exception as exc:  # noqa: BLE001
+            self.log_app(
+                f"预热加载器兼容列表失败：{exc}", level="WARN", scope="loader"
+            )
+            return
+
+        def work() -> None:
+            try:
+                self.loader_support.preload(source_mode, fetcher)
+            except Exception as exc:  # noqa: BLE001 - 后台预热绝不能让界面崩
+                self.log_app(
+                    f"预热加载器兼容列表失败：{exc}", level="WARN", scope="loader"
+                )
+            finally:
+                try:
+                    self.messages.put(("loader_support_updated", source_mode))
+                except Exception:  # noqa: BLE001
+                    pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------------------------------------------------------- 自动更新
+
+    def _cleanup_updates_async(self) -> None:
+        """后台清理上次更新残留（旧备份、.part、旧 Nuitka 缓存目录）。"""
+        import threading
+
+        def work() -> None:
+            try:
+                exe, _mode = updater.current_executable()
+                removed = updater.cleanup_after_update(
+                    exe, updates_dir(), __version__
+                )
+                if removed:
+                    summary = "、".join(Path(path).name for path in removed)
+                    self.log_app(
+                        f"已清理更新残留 {len(removed)} 项：{summary}",
+                        level="INFO",
+                        scope="update",
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self.log_app(
+                    f"清理更新残留失败：{exc}", level="WARN", scope="update"
+                )
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def check_for_updates_async(self, *, manual: bool = False) -> None:
+        """检查启动器更新；结果通过 messages 队列回到 UI 线程。"""
+        if self._update_checking:
+            if manual:
+                self.set_status("正在检查更新，请稍候…")
+            return
+        self._update_checking = True
+        settings_page = self.pages.get("settings")
+        if settings_page is not None and hasattr(settings_page, "set_update_status"):
+            settings_page.set_update_status("正在检查更新…", checking=True)
+        prefer_official = self.config.download_source == "official"
+
+        def work() -> None:
+            info = None
+            errors: list[str] = []
+            err_msg = ""
+            try:
+                info, errors = updater.check_for_update(
+                    __version__, prefer_official=prefer_official
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_msg = str(exc) or exc.__class__.__name__
+            try:
+                self.messages.put(
+                    ("update_check_result", manual, info, errors, err_msg)
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        import threading
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_update_dialog(self, info):
+        existing = self._update_dialog
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    return existing
+            except Exception:  # noqa: BLE001
+                pass
+            self._update_dialog = None
+
+        dialog = UpdateDialog(self.root, self, info)
+        self._update_dialog = dialog
+
+        def _forget(event=None) -> None:
+            if event is not None and getattr(event, "widget", None) is not dialog:
+                return
+            if self._update_dialog is dialog:
+                self._update_dialog = None
+
+        try:
+            dialog.bind("<Destroy>", _forget, add="+")
+        except Exception:  # noqa: BLE001
+            pass
+        return dialog
+
+    def apply_downloaded_update(
+        self, downloaded_exe: Path, target_exe: Path, info
+    ) -> bool:
+        """提交已下载的更新包并退出当前启动器（不终止游戏进程）。"""
+        import os
+
+        from gelauncher.ui.confirm import ask_confirm
+
+        if any(process.poll() is None for process in self.processes.values()):
+            if not ask_confirm(
+                self.root,
+                title="游戏正在运行",
+                message=(
+                    "当前有游戏正在运行，更新只会重启启动器，不会强制关闭游戏。\n\n"
+                    "确定现在重启并应用更新吗？"
+                ),
+                confirm_text="立即更新",
+            ):
+                return False
+
+        needs_uac = not updater.is_dir_writable(Path(target_exe).parent)
+        if needs_uac:
+            if not ask_confirm(
+                self.root,
+                title="需要管理员权限",
+                message=(
+                    f"启动器所在目录需要管理员权限才能写入：\n{Path(target_exe).parent}\n\n"
+                    "接下来将弹出 Windows 管理员授权（UAC）提示，是否继续？"
+                ),
+                confirm_text="继续",
+            ):
+                return False
+
+        self.config.window_geometry = self.root.geometry()
+        self.config.save()
+        single_instance.release()
+        try:
+            updater.launch_update_helper(
+                Path(downloaded_exe),
+                Path(target_exe),
+                old_pid=os.getpid(),
+                new_version=info.version,
+                old_version=__version__,
+                elevate=needs_uac,
+            )
+        except updater.UpdateCancelledError:
+            single_instance.acquire()
+            self.log_app("已取消管理员授权", level="WARN", scope="update")
+            self.set_status("已取消管理员授权")
+            return False
+        except Exception as exc:  # noqa: BLE001
+            single_instance.acquire()
+            self.log_app(
+                f"应用更新失败：{exc}", level="ERROR", scope="update"
+            )
+            messagebox.showerror("应用更新失败", str(exc))
+            return False
+
+        self.log_app("正在退出以应用更新…", level="INFO", scope="update")
+        for window in list(self.log_windows.values()):
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+        self.log_windows.clear()
+        if self.app_log_window is not None:
+            try:
+                self.app_log_window.destroy()
+            except tk.TclError:
+                pass
+            self.app_log_window = None
+        try:
+            self.app_logger.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+        return True
+
+    def check_loader_support_async(
+        self,
+        version_id: str,
+        mc_version: str,
+        *,
+        kinds=None,
+        force_refresh: bool = False,
+        request_id: int = 0,
+    ) -> None:
+        """并发检测各加载器是否支持该 MC 版本，结果通过 messages 回到 UI。"""
+        target_kinds = tuple(kinds) if kinds is not None else LOADER_ORDER
+        try:
+            source_mode = str(self.config.download_source or "auto")
+            fetcher = self.make_meta_fetcher()
+        except Exception:  # noqa: BLE001
+            return
+
+        for loader_kind in target_kinds:
+
+            def work(kind: str = loader_kind) -> None:
+                from gelauncher.core.install_loader import LoaderSupportResult
+
+                try:
+                    result = self.loader_support.check(
+                        source_mode,
+                        fetcher,
+                        kind,
+                        mc_version,
+                        force_refresh=force_refresh,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    result = LoaderSupportResult(
+                        kind, mc_version, "unknown", error=str(exc)
+                    )
+                try:
+                    status = getattr(result, "status", "")
+                    if status in ("unknown", "error") or getattr(result, "stale", False):
+                        detail = getattr(result, "error", "") or status
+                        self.log_app(
+                            f"加载器兼容检测异常：{kind} / MC {mc_version}（{detail}）",
+                            level="WARN",
+                            scope="loader",
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self.messages.put(
+                        (
+                            "loader_support",
+                            version_id,
+                            mc_version,
+                            kind,
+                            result,
+                            request_id,
+                            force_refresh,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+            threading.Thread(target=work, daemon=True).start()
+
+    def on_download_source_changed(self) -> None:
+        """下载源切换后清空兼容列表内存缓存并重新预热。"""
+        self.log_app(
+            f"下载源已切换：{self.config.download_source}", scope="net"
+        )
+        self.loader_support.invalidate()
+        self.preload_loader_support()
+        versions_page = self.pages.get("versions")
+        if versions_page is not None and getattr(versions_page, "current", None):
+            versions_page._start_loader_support_check(force_refresh=False)
 
     def _restore_geometry(self) -> None:
         """默认窗口大小按屏幕逻辑分辨率算；CTk 的 geometry/minsize 会自动乘缩放。"""
@@ -241,30 +568,104 @@ class LauncherApp:
 
     # ---------------------------------------------------------------- 导航
 
-    def show_page(self, name: str) -> None:
+    def transition(self, work, *, text: str = "") -> None:
+        """用 Win32 WM_SETREDRAW 冻结窗口重绘，完成布局与数据刷新后一次性同步刷新，消除逐块黑框闪烁。"""
+        from gelauncher.ui.winframe import freeze_redraw, unfreeze_redraw
+
+        try:
+            minimized = self.root.state() == "iconic"
+        except tk.TclError:
+            minimized = False
+        try:
+            visible = bool(self.root.winfo_viewable())
+        except tk.TclError:
+            visible = False
+        if minimized or not visible:
+            work()
+            self._needs_reveal_refresh = True
+            return
+
+        hwnd = freeze_redraw(self.root)
+        try:
+            work()
+            self._flush_page_lists(self.pages.get(self.current_page))
+            self.root.update_idletasks()
+        finally:
+            unfreeze_redraw(hwnd)
+
+    @staticmethod
+    def _flush_page_lists(page) -> None:
+        if page is None:
+            return
+        flush = getattr(page, "flush_lists", None)
+        if callable(flush):
+            try:
+                flush()
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            from gelauncher.ui.instance_list import InstanceList
+
+            stack = [page]
+            while stack:
+                widget = stack.pop()
+                if isinstance(widget, InstanceList):
+                    try:
+                        widget.flush_redraw()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+                try:
+                    stack.extend(widget.winfo_children())
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_root_map(self, event=None) -> None:
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        if not self._needs_reveal_refresh:
+            return
+        self._needs_reveal_refresh = False
+        for page in self.pages.values():
+            self._flush_page_lists(page)
+        try:
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
+        try:
+            from gelauncher.ui.winframe import hide_native_titlebar
+
+            hide_native_titlebar(self.root)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def show_page(self, name: str, *, animate: bool = True) -> None:
         if name not in self.pages:
             return
         from gelauncher.ui import theme
 
-        for key, page in self.pages.items():
-            active = key == name
-            if active:
-                # 先更新内容再显示：否则窗口会先闪一下旧列表再刷新
-                page.on_show()
-                page.grid(padx=10, pady=10)
-            else:
-                page.grid_remove()
-            button = self.nav_buttons.get(key)
-            if button is None:
-                continue
-            if type(button).__name__ == "CTkButton":
-                button.configure(
-                    fg_color=theme.ACCENT if active else "transparent",
-                    text_color="#ffffff" if active else theme.TEXT,
-                )
-            else:
-                button.state(["pressed"] if active else ["!pressed"])
-        self.current_page = name
+        def _apply() -> None:
+            target = self.pages[name]
+            target.on_show()
+            target.tkraise()
+            for key, button in self.nav_buttons.items():
+                active = key == name
+                if type(button).__name__ == "CTkButton":
+                    button.configure(
+                        fg_color=theme.ACCENT if active else "transparent",
+                        text_color="#ffffff" if active else theme.TEXT,
+                    )
+                else:
+                    button.state(["pressed"] if active else ["!pressed"])
+            self.current_page = name
+
+        if animate and self.current_page and self.current_page != name:
+            self.transition(_apply, text="切换页面…")
+        else:
+            _apply()
 
     def page(self, name: str):
         return self.pages[name]
@@ -277,10 +678,21 @@ class LauncherApp:
     def notify(self, text: str) -> None:
         """没有常驻日志区了：提示统一进状态栏 + 已打开的日志窗口。"""
         self.set_status(text)
+        self.log_app(text, level="LAUNCHER")
         for window in self.log_windows.values():
             try:
                 window.append(f"[LAUNCHER] {text}")
             except tk.TclError:
+                pass
+
+    def log_app(
+        self, message: str, *, level: str = "LAUNCHER", scope: str = ""
+    ) -> None:
+        entries = self.app_logger.log(message, level=level, scope=scope)
+        for seq, line in entries:
+            try:
+                self.messages.put(("app_log", seq, line))
+            except Exception:  # noqa: BLE001
                 pass
 
     def instance_key(self, version_id: str, root=None) -> str:
@@ -333,17 +745,61 @@ class LauncherApp:
                 if task
                 else None
             ),
+            log_dir=self.layout.root / "logs",
             task=task,
             on_cancel=on_cancel,
         )
         window.instance_key = key
 
         def forget() -> None:
+            if task and callable(on_cancel):
+                try:
+                    on_cancel()
+                except Exception:  # noqa: BLE001
+                    pass
             self.log_windows.pop(key, None)
             window.destroy()
 
         window.protocol("WM_DELETE_WINDOW", forget)
         self.log_windows[key] = window
+        return window
+
+    def open_app_log_window(self) -> LogWindow:
+        existing = self.app_log_window
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    return existing
+            except tk.TclError:
+                pass
+            self.app_log_window = None
+        def _on_clear() -> None:
+            self.app_logger.clear_buffer()
+            window._last_app_log_seq = self.app_logger.latest_seq()
+
+        window = LogWindow(
+            self.root,
+            "gelauncher",
+            log_path=None,
+            log_dir=app_logs_dir(),
+            title="启动器日志 - Ge 启动器",
+            initial_status=f"日志文件：{self.app_logger.log_path}",
+            save_prefix="gelauncher",
+            on_clear=_on_clear,
+        )
+        last_seq, snap = self.app_logger.snapshot_with_seq()
+        window.load_lines([line for _, line in snap])
+        window._last_app_log_seq = last_seq
+
+        def forget() -> None:
+            if self.app_log_window is window:
+                self.app_log_window = None
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", forget)
+        self.app_log_window = window
         return window
 
 
@@ -361,6 +817,14 @@ class LauncherApp:
 
     def finish_task(self, level: str, message: str) -> None:
         """任务收尾：关掉安装窗口，弹结果框。level = ok / cancelled / error。"""
+        label = {"ok": "完成", "warning": "警告", "cancelled": "取消"}.get(
+            level, "失败"
+        )
+        log_level = {"warning": "WARN", "error": "ERROR"}.get(level, "LAUNCHER")
+        summary = " ".join(str(message).splitlines())
+        self.log_app(
+            f"任务{label}：{summary}", level=log_level, scope="task"
+        )
         window = self.task_window
         self.task_window = None
         self.task_token = None
@@ -398,7 +862,14 @@ class LauncherApp:
                 resolved = target.resolve()
                 if resolved.parent != versions_root or not resolved.is_dir():
                     continue
-                shutil.rmtree(resolved)
+                try:
+                    shutil.rmtree(resolved)
+                except (OSError, RuntimeError) as exc:
+                    self.log_line(
+                        instance,
+                        f"[WARN] 清理残留目录失败（{resolved.name}）：{exc}",
+                    )
+                    continue
                 self.log_line(instance, f"[LAUNCHER] 已清理残留目录：{resolved.name}")
             except (OSError, RuntimeError):
                 pass
@@ -425,7 +896,7 @@ class LauncherApp:
             version = self.layout.load_json(version_id)
         except VersionJsonError:
             return True
-        required = version.java_version
+        required = version.required_java_version()
         if not required:
             return True
 
@@ -561,6 +1032,7 @@ class LauncherApp:
             return
         if not self.ensure_java(version_id):
             return
+        self.log_app(f"开始启动实例：{version_id}", scope="launch")
 
         settings = self.config.instance(version_id, root=self.layout.root)
         window = self.open_log_window(version_id) if settings.get("show_log_window", True) else None
@@ -613,6 +1085,11 @@ class LauncherApp:
                 if window is not None:
                     self.messages.put(("log_status", key, "游戏运行中…"))
             except Exception as exc:  # noqa: BLE001 - 启动失败要显示出来
+                self.log_app(
+                    f"启动实例失败：{version_id}：{str(exc).splitlines()[0] if str(exc).splitlines() else exc}",
+                    level="ERROR",
+                    scope="launch",
+                )
                 self.messages.put(("log", key, f"[ERROR] 启动失败：{exc}"))
                 if window is not None:
                     self.messages.put(("log_status", key, "启动失败"))
@@ -632,6 +1109,11 @@ class LauncherApp:
                 self.messages.put(("log_status", key, f"已退出（退出码 {code}）"))
                 self.messages.put(("status", f"{version_id} 已退出（退出码 {code}）"))
                 if code != 0:
+                    self.log_app(
+                        f"实例异常退出：{version_id}（退出码 {code}）",
+                        level="WARN",
+                        scope="launch",
+                    )
                     self.messages.put(
                         ("launch_crashed", version_id, code, str(log_path))
                     )
@@ -710,6 +1192,17 @@ class LauncherApp:
 
         return Fetcher(sources=sources_for(self.config.download_source))
 
+    def make_meta_fetcher(self) -> Fetcher:
+        """元数据走配置目录下的共享磁盘缓存，短超时、少重试。"""
+        from gelauncher.core.net import Fetcher, sources_for
+
+        return Fetcher(
+            sources=sources_for(self.config.download_source),
+            cache_dir=meta_cache_dir(),
+            timeout=8.0,
+            retries=1,
+        )
+
     def import_modpack(self, archive, info, instance: str, game_version: str) -> str | None:
         """导入整合包；返回错误文案（None 表示已经开装）。"""
         from gelauncher.core.install_vanilla import (
@@ -725,6 +1218,8 @@ class LauncherApp:
             return f"整合包里的游戏版本不合法：{game_version!r}"
         if self.layout.instance_exists(instance) or self.layout.version_dir(instance).exists():
             return f"实例「{instance}」已经存在，换个名字"
+        if self.busy:
+            return "上一个任务还没结束，请等它完成后再导入"
 
         token, window = self.begin_task(instance)
         window.start_session(f"导入整合包 {info.name}")
@@ -788,15 +1283,15 @@ class LauncherApp:
             except Cancelled:
                 self.cleanup_partial(instance, before_versions, created=True)
                 self.messages.put(("log", instance, "[LAUNCHER] 已取消，清理残留文件"))
+                self.messages.put(("refresh", None))
                 self.messages.put(
                     ("task_done", ("cancelled", f"已取消导入「{instance}」，本次产生的文件已清理"))
                 )
             except Exception as exc:  # noqa: BLE001
                 self.cleanup_partial(instance, before_versions, created=True)
                 self.messages.put(("log", instance, f"[ERROR] 导入失败：{exc}"))
+                self.messages.put(("refresh", None))
                 self.messages.put(("task_done", ("error", f"导入「{instance}」失败：{exc}")))
-            finally:
-                self.messages.put(("idle", None))
 
         self._start_job(work)
         return None
@@ -820,6 +1315,9 @@ class LauncherApp:
             messagebox.showwarning(
                 "已经有加载器", f"{instance} 现在装的是 {LOADER_LABELS[current]}，先卸载它。"
             )
+            return
+        if self.busy:
+            messagebox.showinfo("等一下", "上一个任务还没结束")
             return
         token, log_window = self.begin_task(instance)
         log_window.start_session(f"给 {instance} 安装 {name}")
@@ -928,8 +1426,9 @@ class LauncherApp:
             self.root,
             title="删除版本",
             message=(
-                f"确定删除 {version_id}？\n\n会删掉整个版本目录：\n{target}\n\n"
-                "存档在 versions/<id>/saves 里的话也会一起没，删之前先备份。"
+                f"确定删除 {version_id}？\n\n"
+                f"永久删除整个版本目录：\n{target}\n\n"
+                "包括存档、模组、资源包、截图…（真的很久！）"
             ),
             confirm_text="删除",
         ):
@@ -963,6 +1462,8 @@ class LauncherApp:
             return str(exc)
         if self.layout.instance_exists(instance) or self.layout.version_dir(instance).exists():
             return f"实例「{instance}」已经存在，换个名字"
+        if self.busy:
+            return "上一个任务还没结束，请等它完成后再安装"
 
         token, window = self.begin_task(instance)
         window.start_session(f"安装 {version_id} 到实例「{instance}」")
@@ -988,6 +1489,14 @@ class LauncherApp:
                     fetcher=fetcher,
                     cancel=token,
                 )
+                if report.version is None:
+                    self.cleanup_partial(instance, before_versions, created=True)
+                    detail = report.messages[-1] if report.messages else "版本 JSON 下载失败"
+                    self.messages.put(("log", instance, f"[ERROR] 安装失败：{detail}"))
+                    self.messages.put(
+                        ("task_done", ("error", f"安装「{instance}」失败：版本 JSON 下载失败"))
+                    )
+                    return
                 if report.downloads.failures:
                     self.messages.put(
                         ("log", instance, f"[ERROR] {len(report.downloads.failures)} 个文件失败")
@@ -998,9 +1507,21 @@ class LauncherApp:
                 self.messages.put(("status", f"{instance} 安装完成"))
                 self.messages.put(("refresh", report.version_id))
                 self.messages.put(("open_version", report.version_id))
-                self.messages.put(
-                    ("task_done", ("ok", f"「{instance}」安装完成"))
-                )
+                if report.downloads.failures:
+                    self.messages.put(
+                        (
+                            "task_done",
+                            (
+                                "warning",
+                                f"「{instance}」安装完成，但有 {len(report.downloads.failures)} "
+                                "个文件下载失败，可稍后用「补全缺失文件」补齐",
+                            ),
+                        )
+                    )
+                else:
+                    self.messages.put(
+                        ("task_done", ("ok", f"「{instance}」安装完成"))
+                    )
             except Cancelled:
                 self.cleanup_partial(instance, before_versions, created=True)
                 self.messages.put(("log", instance, "[LAUNCHER] 已取消，清理残留文件"))
@@ -1061,26 +1582,30 @@ class LauncherApp:
 
     def switch_game_dir(self, path: str) -> None:
         """切换/添加游戏目录（版本页左侧目录列表也走这里）。"""
+        self.log_app(f"切换游戏目录：{path}", scope="dir")
         self.config.add_game_dir(path)
         self.config.save()
         self.layout = GameLayout(Path(path))
-        self.show_page("versions")
+        self.crash_log = self.layout.root / "logs" / "gelauncher-ui-crash.log"
+        self.show_page("versions", animate=False)
         self.pages["versions"].refresh_dirs()
         self.pages["versions"].refresh()
-        self.set_status(f"游戏目录：{path}")
+        self.set_status(f"已切换：{Path(path).name or path}")
 
     # 兼容旧调用点
     def change_game_dir(self, path: str) -> None:
         self.switch_game_dir(path)
 
     def remove_game_dir(self, path: str) -> None:
+        self.log_app(f"移除游戏目录：{path}", scope="dir")
         self.config.forget_game_dir(path)
         self.config.save()
         self.layout = GameLayout(self.config.game_dir_path())
-        self.show_page("versions")
+        self.crash_log = self.layout.root / "logs" / "gelauncher-ui-crash.log"
+        self.show_page("versions", animate=False)
         self.pages["versions"].refresh_dirs()
         self.pages["versions"].refresh()
-        self.set_status(f"已从目录列表移除：{path}")
+        self.set_status(f"已移除目录：{Path(path).name or path}")
 
     # ---------------------------------------------------------------- Java 列表
 
@@ -1140,6 +1665,13 @@ class LauncherApp:
             self.config.java_path = ""
         self.config.save()
         self.detected_javas = list(pairs)
+        if pairs:
+            self.log_app(
+                f"Java 检测完成：找到 {len(pairs)} 个，主版本 Java {pairs[0][0]}",
+                scope="java",
+            )
+        else:
+            self.log_app("Java 检测完成：找到 0 个", scope="java")
         self.messages.put(("java_choices", pairs))
         return pairs
 
@@ -1167,6 +1699,9 @@ class LauncherApp:
                 if not pairs:
                     self.messages.put(("status", "没找到可用的 Java"))
             except Exception as exc:  # noqa: BLE001
+                self.log_app(
+                    f"检测 Java 失败：{exc}", level="WARN", scope="java"
+                )
                 self.messages.put(("status", f"检测 Java 失败：{exc}"))
 
         self._start_job(work)
@@ -1203,6 +1738,11 @@ class LauncherApp:
                 handle.write(text)
         except OSError:
             pass
+        self.log_app(
+            f"界面未捕获异常（已写入 {self.crash_log}）：\n{text.rstrip()}",
+            level="ERROR",
+            scope="ui",
+        )
 
     def _on_close(self) -> None:
         running = [
@@ -1219,6 +1759,13 @@ class LauncherApp:
                 window.destroy()
             except tk.TclError:
                 pass
+        if self.app_log_window is not None:
+            try:
+                self.app_log_window.destroy()
+            except tk.TclError:
+                pass
+            self.app_log_window = None
+        self.app_logger.close()
         self.root.destroy()
 
     def _show_launch_failure(
@@ -1288,6 +1835,17 @@ class LauncherApp:
                             window.set_status(text)
                         except tk.TclError:
                             pass
+                elif kind == "app_log":
+                    _, seq, text = message
+                    window = self.app_log_window
+                    if window is not None and seq > getattr(
+                        window, "_last_app_log_seq", 0
+                    ):
+                        try:
+                            window.append(text)
+                            window._last_app_log_seq = seq
+                        except tk.TclError:
+                            self.app_log_window = None
                 elif kind == "task_done":
                     level, text = message[1]
                     self.finish_task(level, text)
@@ -1329,6 +1887,32 @@ class LauncherApp:
                         refresh = getattr(page, "_refresh_java_hint_async", None)
                         if callable(refresh):
                             refresh()
+                elif kind == "loader_support":
+                    (
+                        _,
+                        version_id,
+                        mc_version,
+                        loader_kind,
+                        result,
+                        request_id,
+                        force_refresh,
+                    ) = message
+                    page = self.pages.get("versions")
+                    handler = getattr(page, "_on_loader_support_result", None)
+                    if callable(handler):
+                        handler(
+                            version_id,
+                            mc_version,
+                            loader_kind,
+                            result,
+                            request_id,
+                            force_refresh=force_refresh,
+                        )
+                elif kind == "loader_support_updated":
+                    page = self.pages.get("versions")
+                    handler = getattr(page, "_on_loader_support_preloaded", None)
+                    if callable(handler):
+                        handler()
                 elif kind == "refresh_java":
                     page = self.pages.get("versions")
                     if page is not None:
@@ -1338,6 +1922,68 @@ class LauncherApp:
                                 refresh()
                             except tk.TclError:
                                 pass
+                elif kind == "update_check_result":
+                    _, manual, info, errors, err_msg = message
+                    self._update_checking = False
+                    settings_page = self.pages.get("settings")
+                    for error in errors or []:
+                        self.log_app(
+                            f"更新检查源告警：{error}",
+                            level="WARN",
+                            scope="update",
+                        )
+                    if err_msg:
+                        self.log_app(
+                            f"检查更新失败：{err_msg}",
+                            level="WARN",
+                            scope="update",
+                        )
+                        if settings_page is not None and hasattr(
+                            settings_page, "set_update_status"
+                        ):
+                            settings_page.set_update_status("检查更新失败")
+                        if manual:
+                            messagebox.showerror("检查更新失败", err_msg)
+                    elif info is None:
+                        self.log_app(
+                            f"已是最新版本：{__version__}",
+                            level="INFO",
+                            scope="update",
+                        )
+                        if settings_page is not None and hasattr(
+                            settings_page, "set_update_status"
+                        ):
+                            settings_page.set_update_status(
+                                f"已是最新版本（{__version__}）"
+                            )
+                        if manual:
+                            messagebox.showinfo(
+                                "已是最新版本",
+                                f"当前 Ge 启动器 {__version__} 已是最新版本。",
+                            )
+                    else:
+                        if settings_page is not None and hasattr(
+                            settings_page, "set_update_status"
+                        ):
+                            settings_page.set_update_status(
+                                f"发现新版本 {info.version}"
+                            )
+                        if (
+                            not manual
+                            and self.config.skipped_update_version == info.version
+                        ):
+                            self.log_app(
+                                f"已跳过新版本 {info.version}",
+                                level="INFO",
+                                scope="update",
+                            )
+                        else:
+                            self.log_app(
+                                f"发现新版本 {info.version}",
+                                level="INFO",
+                                scope="update",
+                            )
+                            self.open_update_dialog(info)
                 elif kind == "launch_failed":
                     self._show_launch_failure(
                         message[1], message[2], message[3], crashed=False
@@ -1355,19 +2001,127 @@ class LauncherApp:
         self.root.after(80, self._poll)
 
 
+def _make_splash(root: tk.Misc) -> tk.Toplevel | None:
+    """启动阶段的小巧加载窗：掩盖主窗口离屏构建与排布过程。"""
+    try:
+        from gelauncher.ui import theme
+        from gelauncher.ui.dpi import system_dpi
+        from gelauncher.ui.titlebar import _icon_image
+
+        scale = max(system_dpi() / 96.0, 1.0)
+        bg = theme.bg()
+        border = theme.border()
+        splash = tk.Toplevel(root)
+        splash.withdraw()
+        splash.overrideredirect(True)
+        splash.configure(bg=border)
+
+        inner = tk.Frame(splash, bg=bg, highlightthickness=0, bd=0)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        icon_img = _icon_image(int(48 * scale))
+        if icon_img is not None:
+            lbl = tk.Label(inner, image=icon_img, bg=bg, bd=0)
+            lbl._img_ref = icon_img  # 防止被 GC
+            lbl.pack(pady=(int(22 * scale), int(8 * scale)))
+        tk.Label(
+            inner,
+            text=f"Ge 启动器 {__version__}",
+            bg=bg,
+            fg=theme.text_color(),
+            font=("Microsoft YaHei UI", 13, "bold"),
+        ).pack(padx=int(24 * scale), pady=(0, int(4 * scale)))
+        tk.Label(
+            inner,
+            text="正在初始化界面…",
+            bg=bg,
+            fg=theme.muted(),
+            font=("Microsoft YaHei UI", 9),
+        ).pack(padx=int(24 * scale), pady=(0, int(22 * scale)))
+
+        splash.update_idletasks()
+        w = max(splash.winfo_reqwidth() + int(48 * scale), int(260 * scale))
+        h = splash.winfo_reqheight() + 2
+        sw, sh = splash.winfo_screenwidth(), splash.winfo_screenheight()
+        x = max((sw - w) // 2, 0)
+        y = max((sh - h) // 2, 0)
+        splash.geometry(f"{w}x{h}+{x}+{y}")
+        splash.deiconify()
+        splash.lift()
+        splash.update_idletasks()
+        try:
+            from gelauncher.ui.winframe import apply_popup_rounded_corners
+
+            if apply_popup_rounded_corners(splash, border):
+                inner.pack_configure(padx=0, pady=0)
+                splash.configure(bg=bg)
+        except Exception:  # noqa: BLE001
+            pass
+        splash.update()
+        return splash
+    except Exception:  # noqa: BLE001 - Splash 只是视觉优化，失败不影响主流程
+        return None
+
+
 def run_ui(config: Config | None = None) -> int:
     from gelauncher.ui import theme
     from gelauncher.ui.dpi import enable_dpi_awareness
     from gelauncher.ui.single_instance import acquire, notify_already_running
+    from gelauncher.ui.winframe import hide_native_titlebar
 
     enable_dpi_awareness()
-    if not acquire():
+    if not acquire(retry_ms=400):
         notify_already_running()
         return 1
     config = config or Config.load()
     theme.set_initial(config.appearance)
     root = theme.make_root()
+    # 注意：不能直接调 root.withdraw()，否则 CustomTkinter 会置位
+    # _withdraw_called_before_window_exists=True 并在 mainloop() 里永久隐藏主窗口！
+    # CTk 在 mainloop() 前本身处于未映射隐藏态，这里只展示独立 Splash 掩盖构建过程。
+    splash = _make_splash(root)
     app = LauncherApp(root, config)
+    app.pages["versions"].refresh_dirs()
+    app.pages["versions"].refresh()
+    root.update_idletasks()
+
+    def _reveal_main() -> None:
+        minimized = False
+        try:
+            minimized = root.state() == "iconic"
+            if root.state() == "withdrawn":
+                root.deiconify()
+        except tk.TclError:
+            pass
+        try:
+            app.pages["versions"]._init_pane()
+        except Exception:  # noqa: BLE001
+            pass
+        for page in app.pages.values():
+            app._flush_page_lists(page)
+        try:
+            root.update_idletasks()
+        except tk.TclError:
+            pass
+        try:
+            hide_native_titlebar(root)
+        except Exception:  # noqa: BLE001
+            pass
+        if splash is not None:
+            try:
+                splash.destroy()
+            except tk.TclError:
+                pass
+        if minimized:
+            app._needs_reveal_refresh = True
+        else:
+            try:
+                root.lift()
+                root.focus_force()
+            except tk.TclError:
+                pass
+
+    root.after(120, _reveal_main)
     try:
         root.mainloop()
     except Exception:  # noqa: BLE001

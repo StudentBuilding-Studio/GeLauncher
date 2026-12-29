@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +25,10 @@ LEVEL_TAGS = {
 }
 
 
+_TIMESTAMP_RE = re.compile(r"^(?:\[\d{2}:\d{2}:\d{2}\]|\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})")
+_LAUNCHER_PREFIXES = ("[LAUNCHER]", "[ERROR]", "[WARN]", "[INFO]")
+
+
 class LogWindow(Dialog):
     def __init__(
         self,
@@ -30,22 +36,40 @@ class LogWindow(Dialog):
         version_id: str,
         *,
         log_path: Path | None = None,
+        log_dir: Path | None = None,
         task: bool = False,
         on_cancel=None,
+        title: str | None = None,
+        initial_status: str | None = None,
+        save_prefix: str | None = None,
+        on_clear=None,
     ) -> None:
         super().__init__(master)
         self.version_id = version_id
         self.log_path = log_path
+        self.log_dir = log_dir or (log_path.parent if log_path is not None else None)
         self._handle = None
         self.task = task
         self.on_cancel = on_cancel
+        self.on_clear = on_clear
+        self._save_prefix = save_prefix if save_prefix is not None else version_id
         self.cancel_button = None
-        self.title(f"{'安装/导入' if task else '日志'} - {version_id}")
+        self.title(
+            title
+            if title is not None
+            else f"{'安装/导入' if task else '日志'} - {version_id}"
+        )
         self.geometry("900x480")
         self.minsize(560, 280)
 
         self.autoscroll = tk.BooleanVar(value=True)
-        self.status_var = tk.StringVar(value="安装中…" if task else "等待游戏输出…")
+        self.status_var = tk.StringVar(
+            value=(
+                initial_status
+                if initial_status is not None
+                else ("安装中…" if task else "等待游戏输出…")
+            )
+        )
 
         self._build()
 
@@ -65,6 +89,10 @@ class LogWindow(Dialog):
         button(toolbar, "保存到…", self.save_as, width=90, height=30).pack(
             side="left", padx=(6, 0)
         )
+        if self.log_dir is not None:
+            button(toolbar, "打开日志目录", self.open_log_dir, width=106, height=30).pack(
+                side="left", padx=(6, 0)
+            )
         ctk.CTkLabel(
             toolbar,
             textvariable=self.status_var,
@@ -100,9 +128,13 @@ class LogWindow(Dialog):
 
         from gelauncher.ui.scrollbar import Scrollbar
 
-        yscroll = Scrollbar(frame, orientation="vertical", command=self.text.yview)
+        yscroll = Scrollbar(
+            frame, orientation="vertical", command=self.text.yview, fixed_bg="#1e1e1e"
+        )
         yscroll.grid(row=0, column=1, sticky="ns")
-        xscroll = Scrollbar(frame, orientation="horizontal", command=self.text.xview)
+        xscroll = Scrollbar(
+            frame, orientation="horizontal", command=self.text.xview, fixed_bg="#1e1e1e"
+        )
         xscroll.grid(row=1, column=0, sticky="ew")
         self.text.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
 
@@ -121,12 +153,19 @@ class LogWindow(Dialog):
         self.append("")
         self.append("=" * 24 + f" {stamp}  {label} " + "=" * 24)
 
+    def _format_line(self, line: str) -> str:
+        stripped = line.strip()
+        if not stripped:
+            return line
+        if stripped.startswith(("====", "——")) or _TIMESTAMP_RE.match(stripped):
+            return line
+        if self.task or line.startswith(_LAUNCHER_PREFIXES):
+            return f"[{datetime.now().strftime('%H:%M:%S')}] {line}"
+        return line
+
     def append(self, line: str) -> None:
-        tag = "INFO"
-        for name in ("ERROR", "WARN", "LAUNCHER"):
-            if f"[{name}" in line or f"/{name}]" in line:
-                tag = name
-                break
+        line = self._format_line(line)
+        tag = self._line_tag(line)
         self.text.configure(state="normal")
         self.text.insert("end", line + "\n", tag)
         # 长时间运行时限制 Text 里的行数，防止内存一直涨
@@ -140,6 +179,34 @@ class LogWindow(Dialog):
             self.text.see("end")
         self.text.configure(state="disabled")
         self._write_file(line)
+
+    @staticmethod
+    def _line_tag(line: str) -> str:
+        for name in ("ERROR", "WARN", "LAUNCHER"):
+            if f"[{name}" in line or f"/{name}]" in line:
+                return name
+        return "INFO"
+
+    def load_lines(self, lines) -> None:
+        """一次性载入历史日志行（不重复加时间戳，也不重复写文件）。"""
+        items = list(lines)
+        if not items:
+            return
+        self.text.configure(state="normal")
+        try:
+            for line in items:
+                text = str(line)
+                self.text.insert("end", text + "\n", self._line_tag(text))
+            try:
+                total = int(self.text.index("end-1c").split(".")[0])
+                if total > 5000:
+                    self.text.delete("1.0", f"{total - 4000}.0")
+            except (tk.TclError, ValueError):
+                pass
+            if self.autoscroll.get():
+                self.text.see("end")
+        finally:
+            self.text.configure(state="disabled")
 
     LOG_LIMIT = 20 * 1024 * 1024
 
@@ -181,13 +248,18 @@ class LogWindow(Dialog):
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
         self.text.configure(state="disabled")
+        if self.on_clear is not None:
+            try:
+                self.on_clear()
+            except Exception:  # noqa: BLE001 - 回调失败不能影响清空按钮
+                pass
 
     def save_as(self) -> None:
         content = self.text.get("1.0", "end").strip()
         if not content:
             messagebox.showinfo("没有内容", "日志还是空的", parent=self)
             return
-        default = f"{self.version_id}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
+        default = f"{self._save_prefix}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
         path = filedialog.asksaveasfilename(
             parent=self,
             defaultextension=".log",
@@ -198,3 +270,12 @@ class LogWindow(Dialog):
             return
         Path(path).write_text(content, encoding="utf-8")
         self.set_status(f"已保存到 {path}")
+
+    def open_log_dir(self) -> None:
+        if self.log_dir is None:
+            return
+        try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(self.log_dir))  # noqa: S606
+        except OSError as exc:
+            messagebox.showerror("打不开日志目录", f"{self.log_dir}\n{exc}", parent=self)

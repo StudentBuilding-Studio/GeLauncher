@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 import time
 from datetime import datetime
@@ -24,8 +25,16 @@ from .core.install_loader import (
     install_fabric,
     install_forge,
 )
-from .core.install_vanilla import InstallError, install_version, missing_report, remote_versions
-from .core.java import JavaError, find_java, installed_javas
+from .core.cancel import Cancelled
+from .core.install_vanilla import (
+    InstallError,
+    InstanceExistsError,
+    install_version,
+    missing_report,
+    remote_versions,
+    validate_instance_name,
+)
+from .core.java import JavaError, find_java, installed_javas, probe_java
 from .core.launch import LaunchError, LaunchOptions, prepare, redact_command, run
 from .core.layout import GameLayout, current_env
 from .core.models import VersionJsonError
@@ -349,6 +358,12 @@ def cmd_import_modpack(args: argparse.Namespace, config: Config) -> int:
 
     layout = _make_layout(args, config)
     fetcher = _fetcher(args, config)
+    java = None
+    if getattr(args, "java", None):
+        java = probe_java(args.java)
+        if java is None:
+            print(f"指定的 Java 跑不起来：{args.java}", file=sys.stderr)
+            return 1
     try:
         info = modpack.detect(args.file)
     except modpack.ModpackError as exc:
@@ -357,6 +372,41 @@ def cmd_import_modpack(args: argparse.Namespace, config: Config) -> int:
     print(f"识别为：{info.summary()}")
     for note in info.notes:
         print(f"  [提示] {note}")
+
+    target_name: str | None
+    try:
+        target_name = validate_instance_name(
+            args.instance_name or info.name or args.version or info.game_version or ""
+        )
+    except InstallError:
+        target_name = None
+    before_versions = set(layout.installed_versions())
+    existed_before = bool(target_name) and (
+        layout.instance_exists(target_name)
+        or layout.version_dir(target_name).exists()
+    )
+
+    def cleanup_created() -> list[str]:
+        versions_root = layout.versions_dir.resolve()
+        targets: list[Path] = []
+        if target_name and not existed_before:
+            targets.append(layout.version_dir(target_name))
+        for name in set(layout.installed_versions()) - before_versions:
+            if name == target_name:
+                continue
+            targets.append(layout.version_dir(name))
+        cleaned: list[str] = []
+        for target in targets:
+            try:
+                resolved = target.resolve()
+                if resolved.parent != versions_root or not resolved.is_dir():
+                    continue
+                shutil.rmtree(resolved)
+                cleaned.append(resolved.name)
+            except (OSError, RuntimeError):
+                continue
+        return cleaned
+
     try:
         report = modpack.install_modpack(
             layout,
@@ -367,14 +417,31 @@ def cmd_import_modpack(args: argparse.Namespace, config: Config) -> int:
             curse_api_key=modpack.effective_curse_api_key(config.curse_api_key),
             fetcher=fetcher,
             progress=lambda stage, message: print(f"  [{stage}] {message}", flush=True),
+            java=java,
         )
-    except (modpack.ModpackError, InstallError) as exc:
+    except InstanceExistsError as exc:
         print(f"导入失败：{exc}", file=sys.stderr)
         return 1
-    if report.downloads.failures:
-        print(f"有 {len(report.downloads.failures)} 个文件没下下来：", file=sys.stderr)
-        for name, reason in report.downloads.failures[:10]:
-            print(f"  - {name}：{reason}", file=sys.stderr)
+    except (Cancelled, KeyboardInterrupt, modpack.ModpackError, InstallError, Exception) as exc:
+        cleaned = cleanup_created()
+        if cleaned:
+            print(f"已清理本次导入产生的目录：{'、'.join(cleaned)}", file=sys.stderr)
+        if isinstance(exc, KeyboardInterrupt):
+            print("导入被中断", file=sys.stderr)
+        else:
+            print(f"导入失败：{exc}", file=sys.stderr)
+        return 1
+    failures = len(report.downloads.failures)
+    unresolved = getattr(report, "unresolved", 0) or 0
+    if failures or unresolved:
+        if failures:
+            print(f"有 {failures} 个文件没下下来：", file=sys.stderr)
+            for name, reason in report.downloads.failures[:10]:
+                print(f"  - {name}：{reason}", file=sys.stderr)
+        print(
+            f"导入未完成：{report.instance} 已保留（失败 {failures} 个，未解析 {unresolved} 个）",
+            file=sys.stderr,
+        )
         return 1
     print(
         f"导入完成：{report.instance}（下载 {report.downloads.downloaded} 个，"
@@ -547,6 +614,83 @@ def cmd_config(args: argparse.Namespace, config: Config) -> int:
     return 0
 
 
+def cmd_check_update(args: argparse.Namespace, config: Config) -> int:
+    from .core import updater
+
+    providers = None
+    prefer_official = False
+    source = getattr(args, "source", None) or "auto"
+    if source == "cnb":
+        providers = [updater.fetch_from_cnb]
+    elif source == "github":
+        providers = [updater.fetch_from_github]
+    elif source == "official":
+        prefer_official = True
+    try:
+        info, errors = updater.check_for_update(
+            __version__, prefer_official=prefer_official, providers=providers
+        )
+    except updater.UpdateError as exc:
+        print(f"检查更新失败：{exc}", file=sys.stderr)
+        return 1
+    for error in errors:
+        print(f"[警告] {error}", file=sys.stderr)
+    if info is None:
+        print(f"当前已是最新版本：{__version__}")
+        return 0
+    print(f"发现新版本：{info.version}（当前 {__version__}，来源 {info.source}）")
+    print(f"标题：{info.title}")
+    print(f"发布时间：{info.published_at}")
+    print(f"资源：{info.asset_name}（{info.size} 字节）")
+    print(f"下载地址：{info.download_url}")
+    print(f"SHA-256：{info.sha256 or '（缺失）'}")
+    print(f"发布页面：{info.release_url}")
+    return 0
+
+
+def _show_update_error(message: str) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, message, "Ge 启动器更新失败", 0x00000010)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _run_apply_update(argv: list[str]) -> int:
+    from .core import updater
+
+    parser = argparse.ArgumentParser(prog="ge --apply-update", add_help=False)
+    parser.add_argument("--apply-update", action="store_true")
+    parser.add_argument("--pid", type=int, default=0)
+    parser.add_argument("--target", type=Path, required=True)
+    parser.add_argument("--new-version", required=True)
+    parser.add_argument("--old-version", default="")
+    parser.add_argument("--elevated", action="store_true")
+    args, _unknown = parser.parse_known_args(argv)
+    source_exe, _mode = updater.current_executable()
+    if source_exe is None:
+        source_exe = Path(sys.argv[0]).resolve()
+    try:
+        updater.apply_update(
+            args.target,
+            source_exe=source_exe,
+            old_pid=args.pid,
+            new_version=args.new_version,
+            old_version=args.old_version,
+            elevated=args.elevated,
+            relaunch=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        message = str(exc) or exc.__class__.__name__
+        print(f"应用更新失败：{message}", file=sys.stderr)
+        _show_update_error(message)
+        return 1
+    return 0
+
+
 def cmd_info(args: argparse.Namespace, config: Config) -> int:
     """打印一个版本的解析结果：合并 inheritance 后到底有哪些库生效。"""
     layout = _make_layout(args, config)
@@ -706,10 +850,23 @@ def build_parser() -> argparse.ArgumentParser:
     cfg.add_argument("value", nargs="?")
     cfg.set_defaults(func=cmd_config)
 
+    check_update = sub.add_parser("check-update", help="检查启动器更新")
+    check_update.add_argument(
+        "--source",
+        choices=["auto", "official", "cnb", "github"],
+        default="auto",
+        help="检查更新的来源：auto / official / cnb / github",
+    )
+    check_update.set_defaults(func=cmd_check_update)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if "--apply-update" in argv:
+        return _run_apply_update(list(argv))
     parser = build_parser()
     args = parser.parse_args(argv)
     config = Config.load()

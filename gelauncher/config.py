@@ -20,6 +20,9 @@ from typing import Any
 
 
 def config_dir() -> Path:
+    override = os.environ.get("GELAUNCHER_CONFIG_DIR", "").strip()
+    if override:
+        return Path(override)
     base = os.environ.get("APPDATA")
     root = Path(base) if base else Path.home()
     return root / "GeLauncher"
@@ -28,6 +31,26 @@ def config_dir() -> Path:
 def managed_java_dir() -> Path:
     """启动器自己下载的 Java（Temurin）统一放在配置目录下，而不是游戏目录。"""
     return config_dir() / "java"
+
+
+def meta_cache_dir() -> Path:
+    """元数据缓存目录：放在配置目录下，跨游戏目录复用。"""
+    return config_dir() / "cache" / "meta"
+
+
+def app_logs_dir() -> Path:
+    """启动器自身运行日志目录（放在配置目录下）。"""
+    return config_dir() / "logs"
+
+
+def app_log_path() -> Path:
+    """启动器自身运行日志文件。"""
+    return app_logs_dir() / "gelauncher.log"
+
+
+def updates_dir() -> Path:
+    """自动更新下载/暂存目录（放在配置目录下）。"""
+    return config_dir() / "updates"
 
 
 def config_path() -> Path:
@@ -94,6 +117,10 @@ class Config:
     process_priority: str = "normal"
     #: 外观："system" 跟随系统 / "light" 浅色 / "dark" 深色
     appearance: str = "system"
+    #: 启动时是否自动检查更新
+    auto_check_update: bool = True
+    #: 用户选择"跳过此版本"的版本号
+    skipped_update_version: str = ""
 
     # ---- 账号 ----
     accounts: list[str] = field(default_factory=lambda: ["Player"])
@@ -118,26 +145,35 @@ class Config:
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
         path = path or config_path()
+        backup_path = path.with_name(f"{path.name}.bak")
         config = cls()
+        raw: Any = None
         if path.is_file():
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
-                # 不要静默清空：留一份损坏文件，方便用户/我们恢复
+                # 不要静默清空：留一份损坏文件，并尝试从 .bak 自动恢复
                 try:
                     import time as _time
 
-                    backup = path.with_name(
+                    corrupt = path.with_name(
                         f"{path.name}.corrupt-{_time.strftime('%Y%m%d-%H%M%S')}"
                     )
-                    path.replace(backup)
+                    path.replace(corrupt)
                 except OSError:
                     pass
-                raw = {}
+                raw = None
             except OSError:
-                raw = {}
-            if isinstance(raw, dict):
-                config._apply(raw)
+                raw = None
+        if not isinstance(raw, dict) and backup_path.is_file():
+            try:
+                recovered = json.loads(backup_path.read_text(encoding="utf-8"))
+                if isinstance(recovered, dict):
+                    raw = recovered
+            except (json.JSONDecodeError, OSError):
+                raw = None
+        if isinstance(raw, dict):
+            config._apply(raw)
         if not config.game_dir:
             from .core.layout import default_game_dir
 
@@ -198,6 +234,9 @@ class Config:
 
         if self.appearance not in ("system", "light", "dark"):
             self.appearance = "system"
+
+        self.auto_check_update = bool(self.auto_check_update)
+        self.skipped_update_version = str(self.skipped_update_version or "").strip()
 
         # 目录列表：统一分隔符、去重，并保证当前目录排在最前面
         dirs = [d for d in (self.game_dirs or []) if isinstance(d, str) and d.strip()]
@@ -267,10 +306,22 @@ class Config:
         return choices
 
     def save(self, path: Path | None = None) -> Path:
-        """原子写：先写 .tmp 再 replace，避免并发/崩溃把配置写成半个 JSON。"""
+        """原子写：先更新 .bak 滚动备份，再写 .tmp 并 os.replace，防止崩溃/误覆盖丢配置。"""
         path = path or config_path()
         with _SAVE_LOCK:
             path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_file():
+                try:
+                    existing = path.read_bytes()
+                    if len(existing) > 2:
+                        bak = path.with_name(f"{path.name}.bak")
+                        bak_tmp = path.with_name(
+                            f".{path.name}.bak.{os.getpid()}.{threading.get_ident()}.tmp"
+                        )
+                        bak_tmp.write_bytes(existing)
+                        os.replace(bak_tmp, bak)
+                except OSError:
+                    pass
             payload = {key: value for key, value in asdict(self).items()}
             tmp = path.with_name(
                 f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
