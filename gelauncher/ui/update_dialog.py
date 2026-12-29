@@ -62,30 +62,49 @@ class UpdateDialog(Dialog):
         header = ctk.CTkFrame(body, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(0, weight=1)
+        title_row = ctk.CTkFrame(header, fg_color="transparent")
+        title_row.grid(row=0, column=0, sticky="w")
         ctk.CTkLabel(
-            header,
-            text=f"发现新版本 {info.version}",
+            title_row,
+            text="发现新版本",
             anchor="w",
             font=ctk.CTkFont(family="Microsoft YaHei UI", size=17, weight="bold"),
-        ).grid(row=0, column=0, sticky="w")
+        ).pack(side="left")
+        self.version_badge_label = ctk.CTkLabel(
+            title_row,
+            text=f"{__version__} → {info.version}",
+            corner_radius=6,
+            fg_color=("#e6ebf2", "#272c36"),
+            text_color=theme.TEXT,
+            padx=8,
+            pady=2,
+            font=ctk.CTkFont(family="Microsoft YaHei UI", size=11),
+        )
+        self.version_badge_label.pack(side="left", padx=(10, 0))
 
         source_label = "CNB 国内镜像" if info.source == "cnb" else "GitHub"
         if info.size > 0:
             size_text = f"{info.size / (1024 * 1024):.1f} MB"
         else:
             size_text = "未知大小"
-        meta = (
-            f"当前版本：{__version__}   ·   新版本：{info.version}   ·   "
-            f"下载来源：{source_label}   ·   文件大小：{size_text}"
-        )
-        ctk.CTkLabel(
-            header,
-            text=meta,
+        meta_row = ctk.CTkFrame(header, fg_color="transparent")
+        meta_row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.source_meta_label = ctk.CTkLabel(
+            meta_row,
+            text=f"来源  {source_label}",
             anchor="w",
-            justify="left",
             text_color=theme.MUTED,
             font=ctk.CTkFont(family="Microsoft YaHei UI", size=11),
-        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+        )
+        self.source_meta_label.pack(side="left")
+        self.size_meta_label = ctk.CTkLabel(
+            meta_row,
+            text=f"大小  {size_text}",
+            anchor="e",
+            text_color=theme.MUTED,
+            font=ctk.CTkFont(family="Microsoft YaHei UI", size=11),
+        )
+        self.size_meta_label.pack(side="right")
 
         card = ctk.CTkFrame(body, corner_radius=12, fg_color=theme.CARD)
         card.grid(row=1, column=0, sticky="nsew", pady=(12, 8))

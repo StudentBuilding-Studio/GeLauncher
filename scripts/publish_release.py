@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -29,6 +30,18 @@ from gelauncher.core import updater  # noqa: E402
 CNB_REPO = "studentbuilding-studio/GeLauncher"
 GITHUB_REPO = "StudentBuilding-Studio/GeLauncher"
 CNB_API_BASE = "https://api.cnb.cool"
+DEFAULT_CNB_TOKEN_FILE = Path.home() / ".gelauncher-secrets" / "cnb_token"
+GH_FALLBACK_CMD = (
+    Path.home()
+    / ".gemini"
+    / "config"
+    / "plugins"
+    / "github"
+    / "skills"
+    / "github"
+    / "scripts"
+    / "gh.cmd"
+)
 
 
 class _NotFound(RuntimeError):
@@ -123,6 +136,99 @@ def _http_request(
 
 def _json_body(data) -> bytes:
     return json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+
+def _read_token_file(path: Path) -> str:
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            return stripped
+    return ""
+
+
+def resolve_cnb_token(token_file: Path | None = None) -> tuple[str, str]:
+    """按优先级解析 CNB 令牌，返回 (token, 来源说明)；找不到返回 ("", "")。"""
+    if token_file is not None:
+        token = _read_token_file(Path(token_file))
+        if token:
+            return token, f"密钥文件 {Path(token_file)}"
+    for env_name in ("CNB_TOKEN", "CNB_ACCESS_TOKEN"):
+        token = os.environ.get(env_name, "").strip()
+        if token:
+            return token, f"环境变量 {env_name}"
+    default_path = Path(DEFAULT_CNB_TOKEN_FILE)
+    if token_file is None or Path(token_file) != default_path:
+        token = _read_token_file(default_path)
+        if token:
+            return token, f"密钥文件 {default_path}"
+    return "", ""
+
+
+def _redact_secrets(text: str, *secrets: str) -> str:
+    redacted = str(text)
+    for secret in secrets:
+        if secret:
+            redacted = redacted.replace(secret, "***")
+    return redacted
+
+
+def push_to_cnb(repo: str, branch: str, tag: str, token: str) -> None:
+    """用 Basic 认证头推送分支与标签到 CNB，避免令牌写入 URL / git 配置。"""
+    basic = base64.b64encode(f"cnb:{token}".encode("utf-8")).decode("ascii")
+    header = f"Authorization: Basic {basic}"
+    cmd = [
+        "git",
+        "-c",
+        f"http.extraHeader={header}",
+        "push",
+        f"https://cnb.cool/{repo}.git",
+        branch,
+        tag,
+    ]
+    try:
+        subprocess.run(
+            cmd,
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = "\n".join(
+            part
+            for part in (
+                (exc.stderr or "").strip(),
+                (exc.stdout or "").strip(),
+            )
+            if part
+        )
+        if not detail:
+            detail = f"git 退出码 {exc.returncode}"
+        safe = _redact_secrets(detail, token, basic)
+        raise RuntimeError(f"git push 到 CNB 失败：{safe}") from None
+    except OSError as exc:
+        safe = _redact_secrets(str(exc), token, basic)
+        raise RuntimeError(f"git push 到 CNB 失败：{safe}") from None
+
+
+def _find_gh() -> str:
+    found = shutil.which("gh")
+    if found:
+        return found
+    if Path(GH_FALLBACK_CMD).is_file():
+        return str(GH_FALLBACK_CMD)
+    return "gh"
+
+
+def _gh_env(gh_command: str) -> dict[str, str]:
+    env = os.environ.copy()
+    if gh_command.lower().endswith((".cmd", ".bat")) and env.get("PSModulePath"):
+        env.pop("PSModulePath", None)
+    return env
 
 
 def _extract_release_id(payload) -> str:
@@ -224,16 +330,19 @@ def publish_to_cnb(
 def publish_to_github(
     repo: str, tag: str, title: str, body: str, files: list[Path]
 ) -> None:
+    gh = _find_gh()
+    env = _gh_env(gh)
     view = subprocess.run(
-        ["gh", "release", "view", tag, "--repo", repo],
+        [gh, "release", "view", tag, "--repo", repo],
         capture_output=True,
         text=True,
+        env=env,
     )
     paths = [str(Path(file)) for file in files]
     if view.returncode == 0:
         subprocess.run(
             [
-                "gh",
+                gh,
                 "release",
                 "upload",
                 tag,
@@ -243,11 +352,12 @@ def publish_to_github(
                 *paths,
             ],
             check=True,
+            env=env,
         )
     else:
         subprocess.run(
             [
-                "gh",
+                gh,
                 "release",
                 "create",
                 tag,
@@ -260,6 +370,7 @@ def publish_to_github(
                 *paths,
             ],
             check=True,
+            env=env,
         )
 
 
@@ -298,6 +409,23 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--notes-file", type=Path, default=None, help="发布说明文件")
     parser.add_argument("--dry-run", action="store_true", help="只生成产物并打印计划")
     parser.add_argument(
+        "--cnb-token-file",
+        type=Path,
+        default=None,
+        help=f"显式指定 CNB 令牌文件（默认回退 {DEFAULT_CNB_TOKEN_FILE}）",
+    )
+    parser.add_argument(
+        "--branch",
+        default="main",
+        help="推送 CNB 时使用的分支（默认 main）",
+    )
+    parser.add_argument(
+        "--push-cnb",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="发布 CNB 时同时推送分支与标签（默认开启；--no-push-cnb 可跳过）",
+    )
+    parser.add_argument(
         "--skip-verify", action="store_true", help="跳过发布后的匿名拉取校验"
     )
     return parser
@@ -333,13 +461,17 @@ def main(argv: list[str] | None = None) -> int:
         exe_path, version, out_dir
     )
     files = [versioned_exe, sums_path]
+    token, token_source = resolve_cnb_token(args.cnb_token_file)
 
     if args.dry_run:
         print("== 发布计划（dry-run，不执行任何上传）==")
         print(f"版本：{version}")
         print(f"Tag：{tag}")
+        print(f"分支：{args.branch}")
         print(f"标题：{title}")
         print(f"目标：{args.target}")
+        print(f"CNB 密钥来源：{token_source or '未找到（dry-run 不发布）'}")
+        print(f"推送 CNB：{'是' if args.push_cnb else '否'}")
         print(f"版本化产物：{versioned_exe}")
         print(f"校验文件：{sums_path}")
         print(f"SHA-256：{digest}")
@@ -351,13 +483,19 @@ def main(argv: list[str] | None = None) -> int:
         args.target
     ]
     if "cnb" in targets:
-        token = (
-            os.environ.get("CNB_TOKEN", "")
-            or os.environ.get("CNB_ACCESS_TOKEN", "")
-        ).strip()
         if not token:
-            print("缺少 CNB_TOKEN 环境变量", file=sys.stderr)
+            print(
+                "缺少 CNB 令牌。可临时设置环境变量：\n"
+                "  $env:CNB_TOKEN = '<你的令牌>'\n"
+                "或把令牌写入密钥文件实现永久免输入一键发布：\n"
+                f"  {DEFAULT_CNB_TOKEN_FILE}\n"
+                "也可以用 --cnb-token-file 指定独立密钥文件。",
+                file=sys.stderr,
+            )
             return 1
+        if args.push_cnb:
+            push_to_cnb(CNB_REPO, args.branch, tag, token)
+            print(f"CNB 推送完成：分支 {args.branch}，标签 {tag}")
         release_id = publish_to_cnb(
             CNB_REPO, tag, title, body, files, token
         )

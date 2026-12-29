@@ -1076,7 +1076,7 @@ class VersionsPage(Page):
             st_lbl = self._loader_status_labels[kind]
             if kind in installed_map:
                 ver = installed_map[kind]
-                st_var.set(f"已安装 · {ver}" if ver else "已安装")
+                st_var.set(f"已安装 {ver}" if ver else "已安装")
                 st_lbl.configure(text_color=("#16a34a", "#4ade80"))
                 btn.configure(
                     state="normal",
@@ -1263,31 +1263,31 @@ class VersionsPage(Page):
                 required, self.app.java_choices(), preferred=self.app.config.java_path
             )
             if runtime is None:
-                text = "自动选择：没检测到可用的 Java，点「检测」或手动指定"
+                text = "自动选择未找到可用 Java，请点击「检测」或手动指定"
                 color = "#b00020"
             elif satisfied:
-                text = f"自动选择：Java {runtime.major}（{runtime.path}）"
+                text = f"自动选用 Java {runtime.major}\n{runtime.path}"
             else:
                 text = (
-                    f"自动选择：没找到 Java {required}，会退回 Java {runtime.major}"
-                    f"（{runtime.path}）；建议装 Java {required}"
+                    f"未找到 Java {required}，暂退回 Java {runtime.major}"
+                    f"（建议安装 Java {required}）\n{runtime.path}"
                 )
                 color = "#b00020"
         else:
             runtime = probe_java_cached(value)
             if runtime is None:
-                text = f"手动指定：{value}（跑不起来）"
+                text = f"手动指定的 Java 无法运行\n{value}"
                 color = "#b00020"
             elif required is not None and not java_major_compatible(
                 required, runtime.major
             ):
                 if required <= 8:
-                    text = f"手动指定：Java {runtime.major} 太新，该版本需要 Java 8，可能启动失败"
+                    text = f"手动指定为 Java {runtime.major}，该版本需要 Java 8，可能启动失败\n{value}"
                 else:
-                    text = f"手动指定：Java {runtime.major} 低于该版本要求的 {required}，可能启动失败"
+                    text = f"手动指定为 Java {runtime.major}，低于要求的 Java {required}，可能启动失败\n{value}"
                 color = "#b00020"
             else:
-                text = f"手动指定：Java {runtime.major}（{runtime.path}）"
+                text = f"手动指定 Java {runtime.major}\n{value}"
         self.java_hint_var.set(text)
         try:
             self.java_hint_label.configure(text_color=color)
@@ -1989,7 +1989,7 @@ class SettingsPage(Page):
             ),
         )
         self.update_status_var = tk.StringVar(
-            value="国内优先从 CNB 镜像检查，失败自动切换 GitHub"
+            value="点击右侧检查最新正式版"
         )
 
         def _check_update_control(row):

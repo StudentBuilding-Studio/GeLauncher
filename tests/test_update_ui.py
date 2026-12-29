@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import base64
+import builtins
 import importlib.util
 import json
+import subprocess
 import time
 import tkinter
 import urllib.error
@@ -133,6 +136,7 @@ def test_settings_about_has_update_controls_and_saves_switch(app):
 def test_settings_update_status_and_check_button(app, monkeypatch):
     settings = app.pages["settings"]
     app.show_page("settings", animate=False)
+    assert settings.update_status_var.get() == "点击右侧检查最新正式版"
     calls = []
     monkeypatch.setattr(
         app,
@@ -225,6 +229,14 @@ def test_update_dialog_source_mode_offers_download_page(app):
     try:
         app.root.update_idletasks()
         assert str(dialog.title()) == f"发现新版本 {info.version}"
+        assert (
+            str(dialog.version_badge_label.cget("text"))
+            == f"{__version__} → {info.version}"
+        )
+        assert str(dialog.source_meta_label.cget("text")) == "来源  CNB 国内镜像"
+        assert str(dialog.size_meta_label.cget("text")) == "大小  2.0 MB"
+        assert "·" not in str(dialog.source_meta_label.cget("text"))
+        assert "·" not in str(dialog.size_meta_label.cget("text"))
         assert str(dialog.open_page_button.cget("text")) == "打开下载页"
         assert "源码或目录版运行" in dialog.status_var.get()
         rendered = dialog.notes_text.get("1.0", "end")
@@ -263,6 +275,76 @@ def test_update_dialog_self_update_skip_persists_version(app, tmp_path: Path):
             dialog.destroy()
     assert app.config.skipped_update_version == "0.2.0"
     assert Config.load().skipped_update_version == "0.2.0"
+
+
+# ------------------------------------------------------------------ 矢量图标
+
+
+def test_nav_icons_and_vector_ctk_image_without_pil(app, monkeypatch):
+    import customtkinter as ctk
+
+    from gelauncher.ui import icons
+
+    for kind in ("versions", "accounts", "settings"):
+        img = icons.nav_icon(app.root, kind, 18, "#1a1a1a")
+        assert isinstance(img, tkinter.PhotoImage)
+        assert (int(img.width()), int(img.height())) == (18, 18)
+        assert icons.nav_icon(app.root, kind, 18, "#1a1a1a") is img
+
+        vector = icons.nav_ctk_image(
+            app.root,
+            kind,
+            size=18,
+            light_color="#1a1a1a",
+            dark_color="#f2f2f2",
+        )
+        assert isinstance(vector, ctk.CTkImage)
+        assert isinstance(vector, icons.VectorCTkImage)
+        light = vector.create_scaled_photo_image(1.0, "light")
+        dark = vector.create_scaled_photo_image(1.0, "dark")
+        scaled = vector.create_scaled_photo_image(1.5, "light")
+        assert isinstance(light, tkinter.PhotoImage)
+        assert (int(light.width()), int(light.height())) == (18, 18)
+        assert (int(dark.width()), int(dark.height())) == (18, 18)
+        assert (int(scaled.width()), int(scaled.height())) == (27, 27)
+
+    real_import = builtins.__import__
+
+    def block_pil(name, *args, **kwargs):
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("PIL blocked for test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_pil)
+    fresh = icons.nav_icon(app.root, "settings", 21, "#123456")
+    assert isinstance(fresh, tkinter.PhotoImage)
+    assert int(fresh.width()) == 21
+
+
+def test_sidebar_nav_uses_vector_icons_and_updates_active(app):
+    from gelauncher.ui import icons
+
+    assert tuple(ui_app.NAV_ITEMS) == (
+        ("versions", "版本"),
+        ("accounts", "账号"),
+        ("settings", "设置"),
+    )
+    for key, label in ui_app.NAV_ITEMS:
+        button = app.nav_buttons[key]
+        assert str(button.cget("text")) == label
+        assert str(button.cget("compound")) == "left"
+        assert str(button.cget("anchor")) == "w"
+        normal, active = app._nav_icons[key]
+        assert isinstance(normal, icons.VectorCTkImage)
+        assert isinstance(active, icons.VectorCTkImage)
+        expected = active if key == app.current_page else normal
+        assert button.cget("image") is expected
+
+    app.show_page("accounts", animate=False)
+    app.root.update_idletasks()
+    assert app.nav_buttons["accounts"].cget("image") is app._nav_icons["accounts"][1]
+    for key in ("versions", "settings"):
+        assert app.nav_buttons[key].cget("image") is app._nav_icons[key][0]
 
 
 # ------------------------------------------------------------------ 应用更新 / UAC
@@ -533,3 +615,81 @@ def test_publish_to_cnb_reuses_existing_release(tmp_path: Path, monkeypatch):
         method == "POST" and url.endswith("/-/releases")
         for method, url, _req in requests
     )
+
+
+def test_resolve_cnb_token_priority(tmp_path: Path, monkeypatch):
+    module = _load_publish_module()
+    secret_file = tmp_path / "cnb_token"
+    secret_file.write_text(
+        "# 注释行\n\n  file-token-123  \nsecond-line\n", encoding="utf-8"
+    )
+    default_file = tmp_path / "default_token"
+    default_file.write_text("# header\ndefault-token\n", encoding="utf-8")
+    monkeypatch.setattr(module, "DEFAULT_CNB_TOKEN_FILE", default_file)
+    monkeypatch.setenv("CNB_TOKEN", "env-token")
+    monkeypatch.setenv("CNB_ACCESS_TOKEN", "access-token")
+
+    token, source = module.resolve_cnb_token(secret_file)
+    assert token == "file-token-123"
+    assert str(secret_file) in source
+    assert "file-token-123" not in source
+
+    token, source = module.resolve_cnb_token()
+    assert token == "env-token"
+    assert "CNB_TOKEN" in source
+    assert "env-token" not in source
+
+    monkeypatch.delenv("CNB_TOKEN")
+    token, source = module.resolve_cnb_token()
+    assert token == "access-token"
+    assert "CNB_ACCESS_TOKEN" in source
+
+    monkeypatch.delenv("CNB_ACCESS_TOKEN")
+    token, source = module.resolve_cnb_token()
+    assert token == "default-token"
+    assert str(default_file) in source
+
+    missing = tmp_path / "missing_token"
+    monkeypatch.setattr(module, "DEFAULT_CNB_TOKEN_FILE", missing)
+    assert module.resolve_cnb_token() == ("", "")
+    assert module.resolve_cnb_token(missing) == ("", "")
+
+
+def test_push_to_cnb_uses_extra_header_and_redacts(tmp_path: Path, monkeypatch):
+    module = _load_publish_module()
+    token = "s3cr3t-token"
+    expected = base64.b64encode(f"cnb:{token}".encode("utf-8")).decode("ascii")
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((list(cmd), kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    module.push_to_cnb(
+        "studentbuilding-studio/GeLauncher", "main", "v1.2.3", token
+    )
+    cmd, kwargs = calls[0]
+    assert "-c" in cmd
+    header_arg = next(arg for arg in cmd if arg.startswith("http.extraHeader="))
+    assert header_arg == f"http.extraHeader=Authorization: Basic {expected}"
+    assert "push" in cmd
+    assert "https://cnb.cool/studentbuilding-studio/GeLauncher.git" in cmd
+    assert cmd[-2:] == ["main", "v1.2.3"]
+    assert token not in " ".join(cmd)
+    assert kwargs.get("check") is True
+
+    def failing_run(cmd, **kwargs):
+        raise subprocess.CalledProcessError(
+            1, cmd, output="", stderr=f"fatal auth {token} / {expected}"
+        )
+
+    monkeypatch.setattr(module.subprocess, "run", failing_run)
+    with pytest.raises(RuntimeError) as excinfo:
+        module.push_to_cnb(
+            "studentbuilding-studio/GeLauncher", "main", "v1.2.3", token
+        )
+    message = str(excinfo.value)
+    assert token not in message
+    assert expected not in message
+    assert "***" in message

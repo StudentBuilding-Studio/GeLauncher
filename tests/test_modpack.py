@@ -208,6 +208,20 @@ def test_detect_modrinth(tmp_path):
     assert "overrides/" in info.overrides
 
 
+def test_modpack_info_summary_format():
+    info = modpack.ModpackInfo(
+        provider="Modrinth",
+        name="测试包",
+        version="1.0",
+        game_version="1.20.1",
+        loader="fabric",
+        loader_version="0.15.11",
+    )
+    text = info.summary()
+    assert "｜" not in text
+    assert text == "测试包 1.0（Modrinth，MC 1.20.1，fabric 0.15.11）"
+
+
 def test_detect_hmcl_export(tmp_path):
     pack = {
         "jar": {"id": "1.20.1"},

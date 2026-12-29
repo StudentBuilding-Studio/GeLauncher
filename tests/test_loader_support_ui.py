@@ -197,6 +197,7 @@ def test_installed_loader_and_priority_order(app, monkeypatch):
     versions.open("1.12.2")
     # 1.12.2 已装 Forge：直接显示已安装/卸载
     assert versions._loader_status_vars["forge"].get().startswith("已安装")
+    assert "·" not in versions._loader_status_vars["forge"].get()
     assert versions.forge_button.cget("state") == "normal"
     assert versions.forge_button.cget("text") == "卸载"
     # 已安装行不参与异步检测

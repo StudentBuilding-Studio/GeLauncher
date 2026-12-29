@@ -35,17 +35,29 @@ class ModpackImportDialog(Dialog):
         body.pack(fill="both", expand=True, padx=18, pady=16)
         body.columnconfigure(1, weight=1)
 
+        title_row = ctk.CTkFrame(body, fg_color="transparent")
+        title_row.grid(row=0, column=0, columnspan=2, sticky="w")
         ctk.CTkLabel(
-            body,
+            title_row,
             text=info.name,
             anchor="w",
             font=ctk.CTkFont(family="Microsoft YaHei UI", size=15, weight="bold"),
-        ).grid(row=0, column=0, columnspan=2, sticky="w")
+        ).pack(side="left")
+        ctk.CTkLabel(
+            title_row,
+            text=info.provider,
+            corner_radius=6,
+            fg_color=("#e6ebf2", "#272c36"),
+            text_color=theme.MUTED,
+            padx=8,
+            pady=2,
+            font=ctk.CTkFont(family="Microsoft YaHei UI", size=11),
+        ).pack(side="left", padx=(8, 0))
         label(
             body,
-            f"{info.provider} · {info.version or '未知版本'}",
+            f"版本 {info.version or '未知版本'}",
             muted=True,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 12))
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 12))
 
         label(body, "游戏版本").grid(row=2, column=0, sticky="w", pady=4)
         self.version_var = tk.StringVar(value=info.game_version or "未识别")
@@ -81,9 +93,14 @@ class ModpackImportDialog(Dialog):
         )
 
         if info.notes:
+            notes_text = (
+                info.notes[0]
+                if len(info.notes) == 1
+                else "\n".join(f"• {note}" for note in info.notes)
+            )
             label(
                 body,
-                "\n".join(f"· {note}" for note in info.notes),
+                notes_text,
                 wraplength=520,
                 text_color="#a05000",
             ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))

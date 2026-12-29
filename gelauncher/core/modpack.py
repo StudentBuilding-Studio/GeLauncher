@@ -74,7 +74,8 @@ class ModpackInfo:
 
     def summary(self) -> str:
         loader = f"{self.loader} {self.loader_version or ''}".strip() if self.loader else "原版"
-        return f"{self.name} {self.version}｜{self.provider}｜MC {self.game_version or '?'}｜{loader}"
+        head = f"{self.name} {self.version}".strip()
+        return f"{head}（{self.provider}，MC {self.game_version or '?'}，{loader}）"
 
 
 # --------------------------------------------------------------------------- #

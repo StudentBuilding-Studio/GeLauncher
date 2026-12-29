@@ -42,13 +42,13 @@ from gelauncher.core.launch import redact_command, LaunchOptions, prepare, run
 from gelauncher.core.layout import GameLayout
 from gelauncher.ui.log_window import LogWindow
 from gelauncher.ui.pages import AccountsPage, SettingsPage, VersionsPage
-from gelauncher.ui import single_instance
+from gelauncher.ui import icons, single_instance
 from gelauncher.ui.update_dialog import UpdateDialog
 
 NAV_ITEMS = (
-    ("versions", "版本", "📦"),
-    ("accounts", "账号", "👤"),
-    ("settings", "设置", "⚙"),
+    ("versions", "版本"),
+    ("accounts", "账号"),
+    ("settings", "设置"),
 )
 
 
@@ -77,6 +77,7 @@ class LauncherApp:
         self.task_window: LogWindow | None = None
         self.crash_log = self.layout.root / "logs" / "gelauncher-ui-crash.log"
         self.nav_buttons: dict[str, object] = {}
+        self._nav_icons: dict[str, tuple] = {}
         self._update_checking = False
         self._update_dialog = None
 
@@ -166,10 +167,27 @@ class LauncherApp:
         sidebar.grid(row=1, column=0, sticky="ns")
         sidebar.grid_propagate(False)
         sidebar.columnconfigure(0, weight=1)
-        for index, (key, label, icon) in enumerate(NAV_ITEMS, start=0):
+        for index, (key, label) in enumerate(NAV_ITEMS, start=0):
+            normal_img = icons.nav_ctk_image(
+                self.root,
+                key,
+                size=18,
+                light_color=theme.TEXT[0],
+                dark_color=theme.TEXT[1],
+            )
+            active_img = icons.nav_ctk_image(
+                self.root,
+                key,
+                size=18,
+                light_color="#ffffff",
+                dark_color="#ffffff",
+            )
+            self._nav_icons[key] = (normal_img, active_img)
             button = ctk.CTkButton(
                 sidebar,
-                text=f"{icon}  {label}",
+                text=label,
+                image=normal_img,
+                compound="left",
                 anchor="w",
                 height=36,
                 corner_radius=8,
@@ -656,9 +674,15 @@ class LauncherApp:
             for key, button in self.nav_buttons.items():
                 active = key == name
                 if type(button).__name__ == "CTkButton":
+                    images = self._nav_icons.get(key)
                     button.configure(
                         fg_color=theme.ACCENT if active else "transparent",
                         text_color="#ffffff" if active else theme.TEXT,
+                        image=(
+                            images[1 if active else 0]
+                            if images is not None
+                            else button.cget("image")
+                        ),
                     )
                 else:
                     button.state(["pressed"] if active else ["!pressed"])

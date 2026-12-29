@@ -12,6 +12,13 @@ import struct
 import tkinter as tk
 import zlib
 
+try:
+    import customtkinter as _ctk
+
+    _CTkImageBase = _ctk.CTkImage
+except Exception:  # noqa: BLE001 - 无 customtkinter 时仍可渲染普通 PhotoImage
+    _CTkImageBase = object
+
 _CACHE: dict[tuple, tk.PhotoImage] = {}
 
 
@@ -166,3 +173,230 @@ def radio_icon(
     img = tk.PhotoImage(master=root, data=_encode_rgba_png(dim, dim, rows))
     _CACHE[key] = img
     return img
+
+
+# --------------------------------------------------------------------------- #
+# 主导航 SDF 矢量图标
+# --------------------------------------------------------------------------- #
+
+
+def _sdf_cube(u: float, v: float, stroke: float) -> float:
+    """等轴测线框立方体。"""
+    r = 0.78
+    dx = r * math.cos(math.radians(30.0))
+    dy = r * math.sin(math.radians(30.0))
+    top = (0.0, -r)
+    tr = (dx, -dy)
+    br = (dx, dy)
+    bot = (0.0, r)
+    bl = (-dx, dy)
+    tl = (-dx, -dy)
+    cen = (0.0, 0.0)
+    edges = (
+        (top, tr),
+        (tr, br),
+        (br, bot),
+        (bot, bl),
+        (bl, tl),
+        (tl, top),
+        (tl, cen),
+        (tr, cen),
+        (cen, bot),
+    )
+    dist = math.inf
+    for (ax, ay), (bx, by) in edges:
+        d = _dist_segment(u, v, ax, ay, bx, by)
+        if d < dist:
+            dist = d
+    return dist - stroke
+
+
+def _sdf_user(u: float, v: float, stroke: float) -> float:
+    """用户头像：圆头 + 上半椭圆肩弧。"""
+    head = abs(math.hypot(u, v + 0.36) - 0.30) - stroke
+    cx, cy = 0.0, 0.70
+    rx, ry = 0.66, 0.54
+    segments = 28
+    points = []
+    for index in range(segments + 1):
+        angle = math.pi + math.pi * index / segments
+        points.append((cx + rx * math.cos(angle), cy + ry * math.sin(angle)))
+    shoulder = math.inf
+    for index in range(segments):
+        ax, ay = points[index]
+        bx, by = points[index + 1]
+        d = _dist_segment(u, v, ax, ay, bx, by)
+        if d < shoulder:
+            shoulder = d
+    shoulder -= stroke
+    return head if head < shoulder else shoulder
+
+
+def _sdf_gear(u: float, v: float, stroke: float) -> float:
+    """齿轮：中心圆环 + 6 齿闭合折线。"""
+    r = math.hypot(u, v)
+    ring = abs(r - 0.25) - stroke
+    n = 6
+    r_in = 0.56
+    r_out = 0.78
+    step = 2.0 * math.pi / n
+    a_top = step * 0.16
+    a_base = step * 0.27
+    start = -math.pi / 2.0
+    points = []
+    for i in range(n):
+        center = start + i * step
+        points.append((r_in * math.cos(center - a_base), r_in * math.sin(center - a_base)))
+        points.append((r_out * math.cos(center - a_top), r_out * math.sin(center - a_top)))
+        points.append((r_out * math.cos(center + a_top), r_out * math.sin(center + a_top)))
+        points.append((r_in * math.cos(center + a_base), r_in * math.sin(center + a_base)))
+    teeth = math.inf
+    total = len(points)
+    for index in range(total):
+        ax, ay = points[index]
+        bx, by = points[(index + 1) % total]
+        d = _dist_segment(u, v, ax, ay, bx, by)
+        if d < teeth:
+            teeth = d
+    teeth -= stroke
+    return ring if ring < teeth else teeth
+
+
+_NAV_SDF = {
+    "versions": _sdf_cube,
+    "accounts": _sdf_user,
+    "settings": _sdf_gear,
+}
+
+
+def nav_icon(
+    master: tk.Misc | None,
+    kind: str,
+    size_px: int,
+    color_hex: str,
+) -> tk.PhotoImage:
+    """生成主导航矢量图标（抗锯齿 RGBA 透明底）。"""
+    if kind not in _NAV_SDF:
+        raise ValueError(f"未知导航图标类型：{kind!r}")
+    size = max(int(round(size_px)), 14)
+    stroke = 0.095 if size <= 24 else 0.082
+    rkey, root = _root_key(master)
+    key = ("nav", rkey, kind, size, color_hex.lower())
+    cached = _CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    red, green, blue = _parse_hex(color_hex)
+    sdf = _NAV_SDF[kind]
+    half = size / 2.0
+    rows: list[bytearray] = []
+    for y in range(size):
+        v = (y + 0.5) / half - 1.0
+        row = bytearray(size * 4)
+        offset = 0
+        for x in range(size):
+            u = (x + 0.5) / half - 1.0
+            dist_px = sdf(u, v, stroke) * half
+            cov = 0.5 - dist_px
+            if cov > 0.0:
+                alpha = 255 if cov >= 1.0 else int(cov * 255.0 + 0.5)
+                row[offset] = red
+                row[offset + 1] = green
+                row[offset + 2] = blue
+                row[offset + 3] = alpha
+            offset += 4
+        rows.append(row)
+
+    img = tk.PhotoImage(master=root, data=_encode_rgba_png(size, size, rows))
+    _CACHE[key] = img
+    return img
+
+
+class VectorCTkImage(_CTkImageBase):
+    """轻量 CTkImage 替代品：按需调用 nav_icon 生成深浅色/缩放画布，零 PIL 依赖。"""
+
+    _checked_PIL_import = True
+
+    def __init__(
+        self,
+        master: tk.Misc | None,
+        kind: str,
+        *,
+        size: int = 18,
+        light_color: str,
+        dark_color: str,
+    ) -> None:
+        if kind not in _NAV_SDF:
+            raise ValueError(f"未知导航图标类型：{kind!r}")
+        self._master = master
+        self._kind = kind
+        self._size = (size, size)
+        self._light_color = light_color
+        self._dark_color = dark_color
+        self._configure_callback_list: list = []
+        self._scaled_cache: dict[tuple, tk.PhotoImage] = {}
+
+    def add_configure_callback(self, callback) -> None:
+        self._configure_callback_list.append(callback)
+
+    def remove_configure_callback(self, callback) -> None:
+        self._configure_callback_list.remove(callback)
+
+    def configure(self, **kwargs) -> None:
+        if "size" in kwargs:
+            size = kwargs.pop("size")
+            self._size = (size, size) if isinstance(size, int) else size
+        if "light_color" in kwargs:
+            self._light_color = kwargs.pop("light_color")
+        if "dark_color" in kwargs:
+            self._dark_color = kwargs.pop("dark_color")
+        self._scaled_cache.clear()
+        for callback in list(self._configure_callback_list):
+            callback()
+
+    def cget(self, attribute_name: str):
+        if attribute_name == "size":
+            return self._size
+        if attribute_name == "light_color":
+            return self._light_color
+        if attribute_name == "dark_color":
+            return self._dark_color
+        if attribute_name == "kind":
+            return self._kind
+        raise AttributeError(attribute_name)
+
+    def _scaled_size(self, widget_scaling: float) -> int:
+        return max(int(round(self._size[0] * widget_scaling)), 1)
+
+    def create_scaled_photo_image(
+        self, widget_scaling: float, appearance_mode: str
+    ) -> tk.PhotoImage:
+        pixels = self._scaled_size(widget_scaling)
+        color = (
+            self._light_color
+            if appearance_mode == "light"
+            else self._dark_color
+        )
+        key = (pixels, str(color).lower(), appearance_mode)
+        cached = self._scaled_cache.get(key)
+        if cached is None:
+            cached = nav_icon(self._master, self._kind, pixels, color)
+            self._scaled_cache[key] = cached
+        return cached
+
+
+def nav_ctk_image(
+    master: tk.Misc | None,
+    kind: str,
+    *,
+    size: int = 18,
+    light_color: str,
+    dark_color: str,
+) -> VectorCTkImage:
+    return VectorCTkImage(
+        master,
+        kind,
+        size=size,
+        light_color=light_color,
+        dark_color=dark_color,
+    )
