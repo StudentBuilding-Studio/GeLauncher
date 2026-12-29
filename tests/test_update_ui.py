@@ -449,6 +449,7 @@ def test_publish_to_cnb_full_mock_http(tmp_path: Path, monkeypatch):
     create_body = json.loads(create_req["data"].decode("utf-8"))
     assert create_body == {
         "tag_name": "v0.2.0",
+        "target_commitish": "main",
         "name": "GeLauncher 0.2.0",
         "body": "更新说明",
         "draft": False,
@@ -463,6 +464,7 @@ def test_publish_to_cnb_full_mock_http(tmp_path: Path, monkeypatch):
         "asset_name": exe.name,
         "size": len(b"MZ-exe-bytes"),
         "overwrite": True,
+        "ttl": 0,
     }
     put_req = requests[3]
     assert put_req["url"] == f"https://upload.example/{exe.name}"

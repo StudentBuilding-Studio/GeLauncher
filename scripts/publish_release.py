@@ -92,6 +92,15 @@ def _http_request(
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise _NotFound(url) from exc
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:  # noqa: BLE001
+            detail = ""
+        if detail:
+            raise RuntimeError(
+                f"HTTP {exc.code} ({method} {url}): {detail}"
+            ) from exc
         raise
     try:
         status = getattr(response, "status", None)
@@ -151,6 +160,7 @@ def publish_to_cnb(
         create_url = f"{CNB_API_BASE}/{repo}/-/releases"
         create_payload = {
             "tag_name": tag,
+            "target_commitish": "main",
             "name": title,
             "body": body,
             "draft": False,
@@ -180,6 +190,7 @@ def publish_to_cnb(
                     "asset_name": file.name,
                     "size": size,
                     "overwrite": True,
+                    "ttl": 0,
                 }
             ),
             headers={**auth_headers, "Content-Type": "application/json"},
@@ -205,7 +216,7 @@ def publish_to_cnb(
             "POST",
             verify_full,
             data=b"",
-            headers={"Authorization": f"Bearer {token}"},
+            headers={**auth_headers, "Content-Type": "application/json"},
         )
     return str(release_id)
 

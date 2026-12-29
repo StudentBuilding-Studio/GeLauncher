@@ -14,7 +14,9 @@ $python = if ($env:GE_PYTHON) { $env:GE_PYTHON } elseif (Test-Path "C:\Users\adm
 # 从 gelauncher/__init__.py 读取版本号（Nuitka 4.4+ cached 模式自带逐文件 CRC32 校验，重编会自动更新变更文件）
 $versionMatch = Select-String -Path (Join-Path $root "gelauncher\__init__.py") -Pattern '__version__\s*=\s*"([^"]+)"'
 $version = if ($versionMatch) { $versionMatch.Matches[0].Groups[1].Value } else { "0.1.4" }
-$winVersion = "$version.0"
+$verParts = @($version -split '\.' | Where-Object { $_ -match '^\d+$' })
+while ($verParts.Count -lt 4) { $verParts += "0" }
+$winVersion = ($verParts[0..3] -join '.')
 
 $env:PYTHONPATH = "$root;$root\.deps"
 
