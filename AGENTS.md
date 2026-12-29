@@ -66,7 +66,9 @@ GeLauncher 追求**干净、克制、有桌面原生质感**的界面，**坚决
 - 所有 Win32 / DWM / Shell32 ctypes 调用必须显式声明 64 位安全的 `argtypes` / `restype`（如 `wintypes.HWND`、`wintypes.HANDLE`、`ctypes.c_ssize_t`）。
 - 避免在 UI 线程对自身窗口同步调用会重入 `WndProc` 的 `SendMessage` / `ShowWindow`，优先 `ShowWindowAsync` / `PostMessageW`。
 - 主窗口进入 `mainloop()` 前绝不调用 `root.withdraw()`（会触发 CustomTkinter 永久隐藏主窗）。
-- 新矢量图标统一加到 `gelauncher/ui/icons.py`（纯标准库生成抗锯齿 PNG，零 PIL 依赖）。
+- 新矢量图标统一加到 `gelauncher/ui/icons.py`（纯标准库解析 SDF 生成抗锯齿 RGBA PNG → `tk.PhotoImage`，零 PIL 依赖）。
+  - 接入 `CTkButton` 等 CustomTkinter 控件时，必须通过 `icons.nav_ctk_image()` / `VectorCTkImage`（零 PIL 继承 `ctk.CTkImage`，实现 `create_scaled_photo_image` 回调）实现高 DPI 与深浅色自动适配；不要直接传裸 `tk.PhotoImage`（会触发 CTk 警告），也严禁引入 PIL（`build_nuitka.ps1` 明确 `--nofollow-import-to=PIL`）。
+  - 齿轮、多边形等复杂轮廓用精确闭合折线/线段 SDF 绘制，避免极坐标近似梯度造成锯齿毛刺。
 
 ### 3.4 老版本与 Java 选择
 - 凡涉及判断实例所需 Java 版本，**一律调用 `version.required_java_version()` 与 `java_major_compatible()`**，禁止直接读可能为 `None` 的 `version.java_version` 或手写 `major >= required`（1.16.5 及以下 / LaunchWrapper 实例必须用 Java 8，不能误配 Java 17/21/25）。
@@ -88,6 +90,11 @@ GeLauncher 追求**干净、克制、有桌面原生质感**的界面，**坚决
 - **CNB（`cnb.cool`）接口约定**：
   - **匿名读取**：必须请求 `https://cnb.cool/<repo>/-/releases/latest` 并带 `Accept: application/json`，下载必须用 `asset["browser_download_url"]`（或 `https://cnb.cool` + `asset["path"]`）；**切勿用 `https://api.cnb.cool/...` 或 `asset["url"]`**，匿名会返回 401。
   - **鉴权发布**：`scripts/publish_release.py` 走 `https://api.cnb.cool` Swagger 4 步流程（`POST /-/releases` → `POST /asset-upload-url` 带 `ttl: 0` → `PUT upload_url` → `POST verify_url` 必须带 `Accept: application/json` 防 HTTP 406）；令牌需同时具备 `repo-code:rw` 与 `repo-release:rw`。
+  - **密钥与脚本安全约定**：
+    - CNB 令牌统一存放于仓库外私有文件 `%USERPROFILE%\.gelauncher-secrets\cnb_token`（读取优先级：`--cnb-token-file` → `$env:CNB_TOKEN` / `$env:CNB_ACCESS_TOKEN` → 默认密钥文件）；**严禁把令牌放进仓库、Git URL 或 `.git/config`**。
+    - 推送 CNB 分支与标签使用 `git -c http.extraHeader="Authorization: Basic ..."`，任何异常信息必须对令牌原文与 Base64 串做脱敏。
+    - 在 PowerShell 7（`pwsh`）下调用 `.cmd` 形态的 `gh` 包装脚本时，子进程需清空 `PSModulePath`，避免 Windows PowerShell 5.1 找不到 `Get-FileHash`。
+    - 仓库内包含中文字符的 `.ps1` 脚本**必须保存为 UTF-8 with BOM（`EF BB BF`）**，否则 Windows PowerShell 5.1 会按系统 ANSI 解析导致引号错位报错。
 
 ---
 
@@ -107,15 +114,12 @@ GeLauncher 追求**干净、克制、有桌面原生质感**的界面，**坚决
 
 ### 4.2 打包与双源发布
 1. 同步更新 `gelauncher/__init__.py`（`__version__`）与 `pyproject.toml`（`version`）。
-2. 编译单文件版：
+2. 一键编译并发布到 CNB + GitHub（自动读取 `%USERPROFILE%\.gelauncher-secrets\cnb_token` 或 `$env:CNB_TOKEN`，自动推送 CNB 分支与标签，并做 CNB 公开匿名拉取校验）：
    ```powershell
-   powershell -ExecutionPolicy Bypass -File packaging/build_nuitka.ps1
+   # 先预演检查产物与 SHA-256
+   powershell -ExecutionPolicy Bypass -File scripts/publish.ps1 -DryRun
+   # 编译单文件版并双源发布（也可传 -Target cnb 或 -Target github，以及 -NotesFile <说明文件>）
+   powershell -ExecutionPolicy Bypass -File scripts/publish.ps1 -Build -Target all -NotesFile <说明文件>
    ```
-3. 生成版本化产物 `dist/GeLauncher-<ver>.exe` 与 `dist/SHA256SUMS.txt` 并发布：
-   ```powershell
-   # 先预演检查
-   C:\Users\admin\AppData\Local\Python\bin\python.exe scripts/publish_release.py --dry-run
-   # 正式推送到 CNB（需 $env:CNB_TOKEN）与 GitHub（需 gh 已登录）
-   C:\Users\admin\AppData\Local\Python\bin\python.exe scripts/publish_release.py --target all --notes-file <说明文件>
-   ```
-4. **验证不能只看单测**：涉及 Nuitka 打包、窗口行为、网络协议（CNB/GitHub/BMCLAPI）的改动，必须做真实环境/真实产物验证，发现异常直接定位根因，不得粉饰太平。
+   （单独编译可直接跑 `powershell -ExecutionPolicy Bypass -File packaging/build_nuitka.ps1`。）
+3. **验证不能只看单测**：涉及 Nuitka 打包、窗口行为、网络协议（CNB/GitHub/BMCLAPI）与 PowerShell 脚本的改动，必须做真实环境/真实产物验证，发现异常直接定位根因，不得粉饰太平。

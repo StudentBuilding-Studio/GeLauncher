@@ -21,10 +21,11 @@
 ### 安装加载器
 
 - 支持 Fabric / Forge / NeoForge，全部装进现有实例（和 HMCL 的 patch 一样）
-- 点「装 Fabric / Forge / NeoForge」先选版本再安装
+- 自动检测当前 MC 版本对各加载器的兼容性并标注不支持项，支持手动刷新与断网旧缓存兜底
+- 点「安装」先选版本再安装
 - Forge / NeoForge 优先走 `install_profile` / processors 流程，不依赖 installer 的 `--installClient`
-  - 老版本 Forge（如 1.7.10 / 1.12.2）也能通过 `install_profile` 安装
-  - 合并后的实例 JSON 会备份成 `<id>.json.vanilla-backup`，可随时「卸载加载器」还原
+  - 老版本 Forge（如 1.6.4 / 1.7.10 / 1.12.2）也能通过 `install_profile` 安装，兼容 1.20.1 NeoForge 历史分支
+  - 合并后的实例 JSON 会备份成 `<id>.json.vanilla-backup`，可随时「卸载」还原
   - 一个实例同时只能装一个加载器
 - installer 只有在 **sha1 校验通过** 时才会被执行；没有校验值的版本改走 profile 安装
 
@@ -45,21 +46,28 @@
 
 ### 界面
 
-- CustomTkinter 界面：版本 / 账号 / 设置三个一级页面
-- 浅色 / 深色 / 跟随系统主题
+- CustomTkinter 界面：版本 / 账号 / 设置三个一级页面，左侧导航使用零 PIL 依赖的自绘抗锯齿矢量图标
+- 浅色 / 深色 / 跟随系统主题，四层语义表面色分层，无生硬分割线
 - 自绘标题栏：高清图标、可调字体、最小化 / 关闭，支持拖动
 - 实例详情分「实例设置 / 自动安装 / 浏览 / 管理」，右侧内容可滚动
 - 设置页与实例设置使用同一套行式布局，纯选项下拉只读
 
+### 自动更新与诊断日志
+
+- 国内优先从 [CNB 镜像仓库](https://cnb.cool/studentbuilding-studio/GeLauncher) 检查与下载正式版更新，失败自动降级到 GitHub Releases
+- 支持启动后后台静默检查、跳过指定版本，也可在「设置 → 关于」手动检查
+- 单文件绿色版支持无脚本原地更新（强制校验 SHA-256 与 PE 文件头，失败自动回滚 `.old`），位于只读目录时自动支持 Windows UAC 提权并以普通权限重启新版
+- 「设置 → 环境 → 诊断与目录」提供独立的启动器全局运行日志窗口，记录环境检测、下载源切换、更新与异常信息
+
 ### 可靠性与安全
 
-- 下载全程 sha1 校验、多源自动切换、`.part` 临时文件、单文件 4GB 上限
+- 下载全程 sha1 / sha256 校验、多源自动切换、4xx 快速失败、`.part` 临时文件、单文件 4GB 上限
 - installer 执行前必须通过 sha1 校验
 - 下载/解压有大小与文件数上限，防 zip bomb 与磁盘写满
 - 日志窗口里的 `--accessToken` 会打码
-- `config.json` 损坏时先备份为 `.corrupt-时间戳`，不静默清空
+- `config.json` 写入前更新 `.bak` 滚动备份，损坏时备份为 `.corrupt-时间戳` 并尝试自动恢复，不静默清空
 - Windows 单实例锁，避免两个启动器同时改配置 / 装同一个实例
-- 安装/导入可取消，取消后会清理这次新建的残留
+- 安装/导入可取消（关闭任务窗自动取消），取消后会清理这次新建的残留
 - 游戏启动失败或异常退出（退出码非 0）会弹提示，可直接查看日志
 
 ## 快速开始
@@ -93,7 +101,9 @@ python -m gelauncher launch --version-id 1.21.8
 
 - **版本隔离**：游戏工作目录默认是 `versions/<id>/`
 - `.minecraft` 根目录只放 `libraries/`、`assets/`、`versions/`
-- 启动器配置：`%APPDATA%\GeLauncher\config.json`
+- 启动器配置：`%APPDATA%\GeLauncher\config.json`（含 `.bak` 备份）
+- 启动器运行日志：`%APPDATA%\GeLauncher\logs\gelauncher.log`（超过 20MB 轮转为 `.1`）
+- 共享元数据缓存：`%APPDATA%\GeLauncher\cache\meta\`
 - 自动安装的 Java：`%APPDATA%\GeLauncher\java\`
 - 游戏日志：`<游戏目录>/logs/gelauncher-<实例>.log`（超过 20MB 轮转为 `.1`）
 
@@ -131,15 +141,18 @@ python -m gelauncher launch --version-id 1.21.8
   如果该 installer 连 profile 都没有，只能启动已经装好的实例
 - CurseForge 官方 API 在部分网络下会被 Cloudflare 403，默认走第三方代理 `mod.mcimirror.top`，
   代理可用性不由本项目控制
-- 没做联机、模组管理、皮肤、自动更新
-- 自动安装的 Java 只支持 Windows x64
+- 没做联机、模组管理、皮肤
+- 自动安装的 Java 与原地自动更新只支持 Windows x64
 
 ## 开发
+
+工程规范与维护红线见 [AGENTS.md](AGENTS.md)。
 
 ```bash
 python -m pip install -r requirements.txt   # 运行时依赖（customtkinter）
 python -m pip install pytest                # 测试依赖
-python -m pytest                            # 181 个测试
+# 运行隔离回归测试（务必设置 GELAUNCHER_CONFIG_DIR 避免触碰真实配置）
+GELAUNCHER_CONFIG_DIR=/tmp/ge-test python -m pytest --ignore=tests/test_ui.py -s   # 278 项测试
 ```
 
 代码结构：
@@ -147,12 +160,14 @@ python -m pytest                            # 181 个测试
 ```
 gelauncher/
 ├── core/                    # 无界面核心，不 import tkinter
+│   ├── app_log.py           # 启动器全局运行日志（环形缓冲 + 轮转写盘）
+│   ├── updater.py           # 双源自动更新（CNB / GitHub）、SHA-256 校验、UAC 原地替换
 │   ├── cancel.py            # 协作式取消（CancelToken）
 │   ├── java.py              # 找 Java、按版本挑
 │   ├── java_scan.py         # 扫描系统/启动器目录里的 Java、去重
 │   ├── java_install.py      # 自动下载安装 Temurin JDK（sha256 校验）
 │   ├── forge_processors.py  # Forge/NeoForge processors 安装、install_profile
-│   ├── install_loader.py    # 装 Fabric / Forge / NeoForge
+│   ├── install_loader.py    # 装 Fabric / Forge / NeoForge 与兼容性检测
 │   ├── install_vanilla.py   # 装原版
 │   ├── modpack.py           # 整合包识别与导入
 │   ├── models.py            # 版本 JSON → dataclass
@@ -162,7 +177,7 @@ gelauncher/
 │   ├── inherit.py           # inheritsFrom 合并
 │   ├── natives.py           # 解压 natives（zip-slip 防护）
 │   ├── command.py           # 占位符替换 / 离线 UUID
-│   ├── net.py               # 下载器：重试 / 多源 / sha1 / 代理 / 大小上限
+│   ├── net.py               # 下载器：重试 / 多源 / sha1 / gzip 缓存 / 代理 / 大小上限
 │   ├── process_priority.py  # Windows 进程优先级
 │   ├── repair.py            # 补全缺失文件
 │   ├── microsoft.py         # 微软登录（设备代码流）
@@ -171,33 +186,39 @@ gelauncher/
 │   └── launch.py            # 检查 + 拼命令 + 起进程 + 日志泵
 ├── cli.py                   # 命令行入口
 └── ui/                      # CustomTkinter 界面
-    ├── app.py               # 主窗口 / 导航 / 任务 / 单实例
+    ├── app.py               # 主窗口 / 导航 / 任务 / 单实例 / 自动更新调度
     ├── pages.py             # 版本、账号、设置页面
+    ├── icons.py             # 纯标准库解析 SDF 高 DPI 矢量图标（零 PIL）
     ├── titlebar.py          # 自绘标题栏
-    ├── winframe.py          # 去掉系统标题栏 / 高分辨率图标
-    ├── theme.py             # 主题与配色
+    ├── winframe.py          # 去掉系统标题栏 / 高分辨率图标 / DWM 主题同步
+    ├── theme.py             # 主题与四层语义色
     ├── instance_list.py     # Canvas 自绘列表
     ├── scrollbar.py         # 轻量滚动条
-    ├── widgets.py           # Card/Combo/label/button/Dialog
+    ├── widgets.py           # Card/Combo/Dropdown/MemoryStatusBar/Dialog
     ├── confirm.py           # 危险操作确认框
-    ├── single_instance.py   # 单实例锁
-    ├── log_window.py        # 独立日志窗口
+    ├── single_instance.py   # 单实例锁（支持更新交接释放与重试）
+    ├── log_window.py        # 独立日志窗口（游戏日志 / 全局启动器日志）
+    ├── update_dialog.py     # 自动更新弹窗（进度与轻量 Markdown 渲染）
     ├── install_dialog.py / loader_dialog.py / import_dialog.py
     ├── offline_dialog.py / msa_login.py
     └── dpi.py               # DPI 感知
 ```
 
-## 打包
+## 打包与发布
 
-```bash
-powershell -ExecutionPolicy Bypass -File packaging/build.ps1
+主力发布形态为 Nuitka 单文件绿色版（无需附带 `_internal/` 目录，二次启动走本地缓存秒开）：
+
+```powershell
+# 编译单文件版 dist/GeLauncher.exe
+powershell -ExecutionPolicy Bypass -File packaging/build_nuitka.ps1
+
+# 一键编译并发布到 CNB 国内镜像与 GitHub Releases（自动生成版本化 exe 与 SHA256SUMS.txt）
+powershell -ExecutionPolicy Bypass -File scripts/publish.ps1 -Build -Target all
 ```
 
-产物是目录分发形式：`dist/GeLauncher/GeLauncher.exe`（同目录 `_internal/` 要一起带）。
-
-- 图标：`packaging/GeLauncher.ico` 由 `icon瓜.png` 生成（16–256 多尺寸，最近邻缩放），
-  改图后运行 `python packaging/make_icon.py`
-- 发布 zip 与 `SHA256SUMS.txt` 会一起上传到 GitHub Release
+- CNB 发布令牌默认从 `%USERPROFILE%\.gelauncher-secrets\cnb_token` 或 `$env:CNB_TOKEN` 读取
+- 也保留了旧版 PyInstaller 目录打包脚本 `packaging/build.ps1`
+- 图标：`packaging/GeLauncher.ico` 由 `icon瓜.png` 生成（16–256 多尺寸，最近邻缩放），改图后运行 `python packaging/make_icon.py`
 - 代码签名说明见 [packaging/signing.md](packaging/signing.md)
 
 ## 进度
@@ -209,8 +230,9 @@ powershell -ExecutionPolicy Bypass -File packaging/build.ps1
 - [x] M4 Forge / NeoForge（processors / install_profile）
 - [x] M5 UI（CustomTkinter）
 - [x] M5.5 主题、取消、Java 自动安装、预载
-- [x] M6 打包分发
+- [x] M6 打包分发（Nuitka 单文件绿色版）
 - [x] M7 单实例、系统代理、下载上限、日志轮转、安全校验
+- [x] M8 加载器兼容检测、全局启动器日志、CNB / GitHub 双源自动更新（含 UAC）与自绘矢量图标
 
 ## 免责声明
 

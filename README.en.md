@@ -26,12 +26,13 @@ Design notes (Chinese): [简化启动器方案.md](简化启动器方案.md).
 ### Loader installation
 
 - Fabric / Forge / NeoForge, always installed into the existing instance (same idea as HMCL patches)
+- Automatically checks loader compatibility for the instance's Minecraft version, with manual refresh
+  and offline stale-cache fallback
 - Pick a loader version from a list before installing
 - Forge / NeoForge install through `install_profile` / processors and do not rely on the installer's
   `--installClient`
-  - Legacy Forge (1.7.10 / 1.12.2) also installs through `install_profile`
-  - The original instance JSON is backed up as `<id>.json.vanilla-backup`; "uninstall loader"
-    restores it
+  - Legacy Forge (1.6.4 / 1.7.10 / 1.12.2) and 1.20.1 NeoForge are supported via `install_profile`
+  - The original instance JSON is backed up as `<id>.json.vanilla-backup`; uninstalling restores it
   - Only one loader per instance at a time
 - An installer JAR is executed only after its **sha1 checksum is verified**. If no checksum is
   available, the launcher falls back to profile-based installation instead of running the JAR
@@ -58,24 +59,38 @@ Design notes (Chinese): [简化启动器方案.md](简化启动器方案.md).
 
 ### UI
 
-- CustomTkinter with three pages: Versions / Accounts / Settings
-- Light / Dark / Follow system themes
+- CustomTkinter with three pages: Versions / Accounts / Settings, with zero-PIL analytical SDF
+  vector sidebar icons
+- Light / Dark / Follow system themes layered with four semantic surface colors
 - Custom title bar with a high-DPI icon, adjustable fonts, minimize / close, and dragging
 - Instance details are split into Instance Settings / Auto Install / Browse / Manage, with a
   scrollable right-hand panel
 - Settings and instance settings share the same row layout; choice-only dropdowns are read-only
 
+### Auto-update & diagnostics log
+
+- Checks stable releases from the [CNB mirror](https://cnb.cool/studentbuilding-studio/GeLauncher)
+  first and automatically falls back to GitHub Releases
+- Silent background check on startup, "skip this version", and manual checks under Settings → About
+- Script-free in-place replacement for single-file Nuitka builds (enforcing SHA-256 and PE header
+  verification with automatic `.old` rollback), with Windows UAC elevation for read-only folders and
+  non-elevated relaunch
+- Dedicated launcher log window under Settings → Environment → Diagnostics & Directories, persisted
+  to `%APPDATA%\GeLauncher\logs\gelauncher.log` (rotated at 20 MB)
+
 ### Reliability & security
 
-- sha1 verification for all downloads, multi-source fallback, `.part` temp files, and a 4 GB
-  per-file limit
+- sha1 / sha256 verification for all downloads, multi-source fallback, fast-fail on 4xx, `.part`
+  temp files, and a 4 GB per-file limit
 - Installer JARs must pass sha1 verification before execution
 - Download and extraction size/file-count limits to prevent zip bombs and disk exhaustion
 - `--accessToken` is redacted in log windows
-- Corrupt `config.json` is backed up as `.corrupt-<timestamp>` instead of being silently reset
+- Rolling `.bak` backup on every `config.json` save; corrupt configs are backed up as
+  `.corrupt-<timestamp>` and recovered automatically when possible
 - Windows single-instance lock so two launchers cannot overwrite configs or install into the same
   instance concurrently
-- Install/import tasks can be cancelled; partial files created by the task are cleaned up
+- Install/import tasks can be cancelled (including by closing the task window); partial files
+  created by the task are cleaned up
 - If the game fails to start or exits with a non-zero code, a dialog appears with access to the log
 
 ## Quick start
@@ -109,7 +124,9 @@ python -m gelauncher launch --version-id 1.21.8
 
 - **Version isolation**: the game working directory defaults to `versions/<id>/`
 - The `.minecraft` root only contains `libraries/`, `assets/`, and `versions/`
-- Launcher config: `%APPDATA%\GeLauncher\config.json`
+- Launcher config: `%APPDATA%\GeLauncher\config.json` (with `.bak` backup)
+- Launcher log: `%APPDATA%\GeLauncher\logs\gelauncher.log` (rotated to `.1` at 20 MB)
+- Shared metadata cache: `%APPDATA%\GeLauncher\cache\meta\`
 - Auto-installed Java: `%APPDATA%\GeLauncher\java\`
 - Game log: `<game dir>/logs/gelauncher-<instance>.log` (rotated to `.1` at 20 MB)
 
@@ -154,15 +171,18 @@ Release builds are not code-signed. Click "More info → Run anyway". See
   can be launched
 - The official CurseForge API is blocked by Cloudflare on some networks; the third-party proxy
   `mod.mcimirror.top` is used by default and its availability is outside this project's control
-- No multiplayer hosting, mod management, skins, or auto-update
-- Automatic Java installation is Windows x64 only
+- No multiplayer hosting, mod management, or skins
+- Automatic Java installation and in-place self-update are Windows x64 only
 
 ## Development
+
+Maintenance rules and UI design guidelines (Chinese): [AGENTS.md](AGENTS.md).
 
 ```bash
 python -m pip install -r requirements.txt   # runtime dependency (customtkinter)
 python -m pip install pytest                # test dependency
-python -m pytest                            # 181 tests
+# Run isolated regression tests (always set GELAUNCHER_CONFIG_DIR to avoid touching real config)
+GELAUNCHER_CONFIG_DIR=/tmp/ge-test python -m pytest --ignore=tests/test_ui.py -s   # 278 tests
 ```
 
 Code structure:
@@ -170,12 +190,14 @@ Code structure:
 ```
 gelauncher/
 ├── core/                    # UI-free core, does not import tkinter
+│   ├── app_log.py           # launcher runtime log (ring buffer + rotating file)
+│   ├── updater.py           # CNB / GitHub auto-update, SHA-256 check, UAC self-replace
 │   ├── cancel.py            # cooperative cancellation (CancelToken)
 │   ├── java.py              # locate Java, choose by version
 │   ├── java_scan.py         # scan system/launcher Java, deduplicate
 │   ├── java_install.py      # download Temurin JDK (sha256 verified)
 │   ├── forge_processors.py  # Forge/NeoForge processors and install_profile
-│   ├── install_loader.py    # Fabric / Forge / NeoForge installation
+│   ├── install_loader.py    # Fabric / Forge / NeoForge installation & compatibility checks
 │   ├── install_vanilla.py   # vanilla installation
 │   ├── modpack.py           # modpack detection and import
 │   ├── models.py            # version JSON → dataclasses
@@ -185,7 +207,7 @@ gelauncher/
 │   ├── inherit.py           # inheritsFrom merging
 │   ├── natives.py           # natives extraction (zip-slip protected)
 │   ├── command.py           # placeholders / offline UUID
-│   ├── net.py               # downloader: retries / mirrors / sha1 / proxy / size limits
+│   ├── net.py               # downloader: retries / mirrors / sha1 / gzip cache / proxy / limits
 │   ├── process_priority.py  # Windows process priority
 │   ├── repair.py            # repair missing files
 │   ├── microsoft.py         # Microsoft device-code login
@@ -194,33 +216,41 @@ gelauncher/
 │   └── launch.py            # checks + command building + process + log pump
 ├── cli.py                   # command-line entry point
 └── ui/                      # CustomTkinter UI
-    ├── app.py               # main window / navigation / tasks / single instance
+    ├── app.py               # main window / navigation / tasks / single instance / updates
     ├── pages.py             # versions, accounts, settings pages
+    ├── icons.py             # pure-stdlib analytical SDF high-DPI vector icons (no PIL)
     ├── titlebar.py          # custom title bar
-    ├── winframe.py          # native caption removal / high-DPI icon
-    ├── theme.py             # themes and palette
+    ├── winframe.py          # native caption removal / high-DPI icon / DWM theme sync
+    ├── theme.py             # themes and four-layer semantic palette
     ├── instance_list.py     # canvas-drawn list
     ├── scrollbar.py         # lightweight scrollbar
-    ├── widgets.py           # Card/Combo/label/button/Dialog
+    ├── widgets.py           # Card/Combo/Dropdown/MemoryStatusBar/Dialog
     ├── confirm.py           # danger confirmation dialog
-    ├── single_instance.py   # single-instance lock
-    ├── log_window.py        # standalone log window
+    ├── single_instance.py   # single-instance lock (with release & handoff retry)
+    ├── log_window.py        # standalone log window (game log / launcher log)
+    ├── update_dialog.py     # update prompt (progress & lightweight Markdown rendering)
     ├── install_dialog.py / loader_dialog.py / import_dialog.py
     ├── offline_dialog.py / msa_login.py
     └── dpi.py               # DPI awareness
 ```
 
-## Packaging
+## Packaging & publishing
 
-```bash
-powershell -ExecutionPolicy Bypass -File packaging/build.ps1
+The primary distribution is a single-file portable Nuitka executable (no `_internal/` folder;
+cached extraction makes subsequent launches fast):
+
+```powershell
+# Build single-file dist/GeLauncher.exe
+powershell -ExecutionPolicy Bypass -File packaging/build_nuitka.ps1
+
+# Build and publish to CNB mirror + GitHub Releases (generates versioned exe + SHA256SUMS.txt)
+powershell -ExecutionPolicy Bypass -File scripts/publish.ps1 -Build -Target all
 ```
 
-The output is a directory distribution: `dist/GeLauncher/GeLauncher.exe` (ship `_internal/` with it).
-
+- CNB publish token is read from `%USERPROFILE%\.gelauncher-secrets\cnb_token` or `$env:CNB_TOKEN`
+- Legacy PyInstaller directory build script remains available at `packaging/build.ps1`
 - Icon: `packaging/GeLauncher.ico` is generated from `icon瓜.png` (16–256 px, nearest-neighbor),
   regenerate with `python packaging/make_icon.py`
-- Release zips are uploaded to GitHub Releases together with `SHA256SUMS.txt`
 - Code signing: see [packaging/signing.md](packaging/signing.md)
 
 ## Progress
@@ -232,8 +262,9 @@ The output is a directory distribution: `dist/GeLauncher/GeLauncher.exe` (ship `
 - [x] M4 Forge / NeoForge (processors / install_profile)
 - [x] M5 UI (CustomTkinter)
 - [x] M5.5 themes, cancellation, auto Java, preloading
-- [x] M6 packaging & distribution
+- [x] M6 packaging & distribution (Nuitka single-file portable)
 - [x] M7 single instance, system proxy, download limits, log rotation, security checks
+- [x] M8 loader compatibility checks, global launcher log, CNB / GitHub auto-update (with UAC), and custom SDF vector icons
 
 ## Disclaimer
 
