@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Build,
     [string]$Target = "all",
     [string]$Notes = "",
