@@ -36,6 +36,8 @@ class LoaderInstallDialog(Dialog):
         self._pending: tuple[str, object] | None = None
         self._poll_after: str | None = None
         self._fetch_seq = 0
+        self._filter_job = None
+        self._last_filter_keyword = ""
 
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.pack(fill="x", padx=14, pady=(14, 6))
@@ -50,7 +52,9 @@ class LoaderInstallDialog(Dialog):
         self.filter_var = tk.StringVar()
         self.filter_entry = ctk.CTkEntry(toolbar, textvariable=self.filter_var, width=180)
         self.filter_entry.pack(side="left", padx=(6, 0))
-        self.filter_entry.bind("<KeyRelease>", lambda _e: self.refresh_rows())
+        self.filter_entry.bind(
+            "<KeyRelease>", lambda _e: self._schedule_filter_refresh()
+        )
         button(toolbar, "刷新", lambda: self.fetch(force=True)).pack(side="right")
 
         body = ctk.CTkFrame(self, fg_color="transparent")
@@ -170,6 +174,12 @@ class LoaderInstallDialog(Dialog):
         self._poll_after = self.after(80, self._poll)
 
     def destroy(self) -> None:
+        if self._filter_job is not None:
+            try:
+                self.after_cancel(self._filter_job)
+            except tk.TclError:
+                pass
+            self._filter_job = None
         if self._poll_after is not None:
             try:
                 self.after_cancel(self._poll_after)
@@ -195,11 +205,13 @@ class LoaderInstallDialog(Dialog):
         if not self.ready:
             return
         keyword = self.filter_var.get().strip().lower()
-        self.tree.delete(*self.tree.get_children())
+        self._last_filter_keyword = keyword
+        rows: list[tuple[str, str]] = []
         for version in self.versions:
             if keyword and keyword not in version.lower():
                 continue
-            self.tree.insert("", "end", iid=version, text=version)
+            rows.append((version, version))
+        self.tree.set_rows(rows)
         children = self.tree.get_children()
         if children:
             self.tree.selection_set(children[0])
@@ -207,6 +219,25 @@ class LoaderInstallDialog(Dialog):
             self.install_button.configure(state="normal")
         else:
             self.install_button.configure(state="disabled")
+
+    def _schedule_filter_refresh(self) -> None:
+        keyword = self.filter_var.get().strip().lower()
+        if keyword == self._last_filter_keyword:
+            return
+        if self._filter_job is not None:
+            try:
+                self.after_cancel(self._filter_job)
+            except tk.TclError:
+                pass
+        self._last_filter_keyword = keyword
+        try:
+            self._filter_job = self.after(120, self._run_filter_refresh)
+        except tk.TclError:
+            self._filter_job = None
+
+    def _run_filter_refresh(self) -> None:
+        self._filter_job = None
+        self.refresh_rows()
 
     def install_selected(self) -> None:
         if not self.ready:

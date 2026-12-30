@@ -77,39 +77,97 @@ class DangerConfirmDialog(Dialog):
         # 立刻算好尺寸并显示：调用方紧接着会 wait_window，
         # 不能依赖 after_idle，否则窗口可能一直不可见（表现为卡死、没有弹窗）
         self._fit_and_center(master)
-        self.after(120, self._grab)
+        self._grab_after = self.after(120, self._grab)
+
+    def _safe_geometry(self, parent: tk.Misc) -> tuple[int, int, int, int]:
+        self.update_idletasks()
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        width = min(
+            max(self.winfo_reqwidth(), 480), max(screen_w - 48, 360)
+        )
+        height = min(
+            max(self.winfo_reqheight(), 180), max(screen_h - 96, 180)
+        )
+        root = parent.winfo_toplevel() if hasattr(parent, "winfo_toplevel") else parent
+        try:
+            px, py = root.winfo_rootx(), root.winfo_rooty()
+            pw, ph = root.winfo_width(), root.winfo_height()
+            state = root.state()
+            viewable = bool(root.winfo_viewable())
+        except Exception:  # noqa: BLE001
+            px = py = pw = ph = 0
+            state, viewable = "", False
+        if (
+            state == "iconic"
+            or not viewable
+            or pw <= 1
+            or ph <= 1
+            or px < -10000
+            or py < -10000
+        ):
+            self._needs_recenter = True
+            px, py, pw, ph = 0, 0, screen_w, screen_h
+        x = px + (pw - width) // 2
+        y = py + (ph - height) // 2
+        x = max(12, min(x, max(screen_w - width - 12, 12)))
+        y = max(12, min(y, max(screen_h - height - 48, 12)))
+        return int(width), int(height), int(x), int(y)
+
+    def center_on_parent(self) -> None:
+        try:
+            width, height, x, y = self._safe_geometry(self.master)
+            tk.Toplevel.geometry(self, f"{width}x{height}+{x}+{y}")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _fit_and_center(self, parent: tk.Misc) -> None:
         try:
-            self.update_idletasks()
-            width = max(self.winfo_reqwidth(), 480)
-            height = max(self.winfo_reqheight(), 180)
-            try:
-                px, py = parent.winfo_rootx(), parent.winfo_rooty()
-                pw, ph = parent.winfo_width(), parent.winfo_height()
-            except tk.TclError:
-                pw = ph = 0
-            if pw <= 1 or ph <= 1:
-                pw, ph = self.winfo_screenwidth(), self.winfo_screenheight()
-                px = py = 0
-            x = px + max((pw - width) // 2, 0)
-            y = py + max((ph - height) // 2, 0)
-            # 绕过 CTk 的 geometry 缩放：这里用的已经是实际像素
+            width, height, x, y = self._safe_geometry(parent)
             tk.Toplevel.geometry(self, f"{width}x{height}+{x}+{y}")
-        except Exception:  # noqa: BLE001 - 尺寸算错也不能把窗口藏起来
+        except Exception:  # noqa: BLE001
             pass
         finally:
             try:
                 self.lift()
             except tk.TclError:
                 pass
+        try:
+            if not getattr(self, "_revealed", False):
+                owner = getattr(self, "_owner", None)
+                iconic = False
+                try:
+                    iconic = owner is not None and owner.state() == "iconic"
+                except Exception:  # noqa: BLE001
+                    iconic = False
+                if not iconic:
+                    self._reveal_dialog()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _grab(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
         try:
             self.grab_set()
             self.focus_set()
         except tk.TclError:
             pass
+
+    def destroy(self) -> None:
+        job = getattr(self, "_grab_after", None)
+        if job is not None:
+            self._grab_after = None
+            try:
+                self.after_cancel(job)
+            except Exception:  # noqa: BLE001
+                pass
+        super().destroy()
 
     def _confirm(self) -> None:
         self.result = True

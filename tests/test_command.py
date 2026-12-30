@@ -206,3 +206,126 @@ def test_pump_reads_normal_output():
     launch_module._pump(io.StringIO("[12:00:00] [main/INFO]: hello\n"), sink, seen.append)
     assert seen
     assert sink.getvalue()
+
+
+def _legacy_plan(
+    tmp_path,
+    *,
+    minecraft_arguments: str = "--x net.minecraft.launchwrapper.AlphaVanillaTweaker",
+    command: list[str] | None = None,
+    version_id: str = "a1.0.4",
+):
+    from pathlib import Path
+
+    from gelauncher.core.java import JavaRuntime
+    from gelauncher.core.launch import LaunchPlan
+
+    version = VersionJson(
+        id=version_id,
+        main_class="net.minecraft.launchwrapper.Launch",
+        minecraft_arguments=minecraft_arguments,
+        assets="legacy",
+    )
+    return LaunchPlan(
+        command=list(
+            command
+            or [
+                "java",
+                "-cp",
+                "cp",
+                "net.minecraft.launchwrapper.Launch",
+                "--tweakClass",
+                "net.minecraft.launchwrapper.AlphaVanillaTweaker",
+            ]
+        ),
+        cwd=tmp_path,
+        java=JavaRuntime(path=Path("java"), version="1.8.0_392"),
+        version=version,
+        version_id=version_id,
+        classpath=(),
+        natives_dir=tmp_path / "natives",
+    )
+
+
+def test_legacy_alpha_expected_exit_detected(tmp_path):
+    from gelauncher.core.launch import is_expected_legacy_exit
+
+    log = tmp_path / "game.log"
+    log.write_text(
+        "[11:00:00] Launching wrapped minecraft\nStarting up SoundSystem\n",
+        encoding="utf-8",
+    )
+    plan = _legacy_plan(tmp_path)
+    assert is_expected_legacy_exit(plan, 1, elapsed_s=3.0, log_path=log)
+    plan_from_args = _legacy_plan(
+        tmp_path,
+        minecraft_arguments="--gameDir x",
+        command=["java", "net.minecraft.launchwrapper.AlphaVanillaTweaker"],
+    )
+    assert is_expected_legacy_exit(plan_from_args, 1, elapsed_s=4.0, log_path=log)
+
+
+def test_legacy_alpha_expected_exit_rejects_crash_and_modern(tmp_path):
+    from gelauncher.core.launch import is_expected_legacy_exit
+
+    log = tmp_path / "game.log"
+    log.write_text("Launching wrapped minecraft\n", encoding="utf-8")
+    plan = _legacy_plan(tmp_path)
+
+    assert not is_expected_legacy_exit(plan, 1, elapsed_s=1.0, log_path=log)
+    assert not is_expected_legacy_exit(plan, 0, elapsed_s=10.0, log_path=log)
+    assert not is_expected_legacy_exit(plan, 1, elapsed_s=10.0, log_path=None)
+    assert not is_expected_legacy_exit(
+        plan, 1, elapsed_s=10.0, log_path=tmp_path / "missing.log"
+    )
+    for fatal in (
+        "Exception in thread \"main\" java.lang.RuntimeException",
+        "UnsatisfiedLinkError: lwjgl",
+    ):
+        log.write_text(f"Launching wrapped minecraft\n{fatal}\n", encoding="utf-8")
+        assert not is_expected_legacy_exit(plan, 1, elapsed_s=10.0, log_path=log)
+
+    modern = _legacy_plan(
+        tmp_path,
+        minecraft_arguments="--gameDir x",
+        command=["java", "net.minecraft.client.main.Main"],
+        version_id="1.21.8",
+    )
+    log.write_text("Starting up SoundSystem\n", encoding="utf-8")
+    assert not is_expected_legacy_exit(modern, 1, elapsed_s=10.0, log_path=log)
+
+
+def test_run_wait_false_closes_sink_after_process_exit(tmp_path, monkeypatch):
+    import sys
+    import time
+
+    from gelauncher.core import launch as launch_module
+
+    closed = []
+
+    class RecordingSink(launch_module._RotatingSink):
+        def close(self):
+            if not getattr(self, "_recorded", False):
+                self._recorded = True
+                closed.append(True)
+            super().close()
+
+    monkeypatch.setattr(launch_module, "_RotatingSink", RecordingSink)
+    plan = _legacy_plan(
+        tmp_path,
+        command=[sys.executable, "-c", "print('legacy hello')"],
+    )
+    log = tmp_path / "run.log"
+    process = launch_module.run(plan, log_path=log, wait=False)
+    try:
+        assert process.wait(timeout=10) == 0
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not closed:
+            time.sleep(0.02)
+        assert closed
+        assert process.stdout is None or process.stdout.closed
+        assert "legacy hello" in log.read_text(encoding="utf-8")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)

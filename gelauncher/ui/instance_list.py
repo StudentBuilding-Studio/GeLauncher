@@ -88,6 +88,15 @@ class InstanceList(tk.Frame):
         self.scale = theme.scale_factor()
         self.row_height = max(int(row_height * self.scale), 30)
         self._items: dict[str, dict] = {}
+        self._order: list[str] = []
+        self._index_map: dict[str, int] = {}
+        self._data_rev = 0
+        self._layout_cache: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
+        self._rendered: dict[int, str] = {}
+        self._rendered_width = 0
+        self._syncing_viewport = False
+        self._last_height = 0
+        self._last_signature = None
         self._selected: str | None = None
         self._hover: str | None = None
         self._hover_action: tuple[str, str] | None = None
@@ -102,6 +111,7 @@ class InstanceList(tk.Frame):
         self._font_header = tkfont.Font(family="Microsoft YaHei UI", size=10)
         self._font_btn = tkfont.Font(family="Microsoft YaHei UI", size=9)
         self._redraw_job = None
+        self._header_job = None
 
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1 if show_header else 0, weight=1)
@@ -117,7 +127,7 @@ class InstanceList(tk.Frame):
             )
             theme.tag_surface(self._header, self._surface_token)
             self._header.grid(row=0, column=0, columnspan=2, sticky="ew")
-            self._header.bind("<Configure>", lambda _e: self.after(60, self._draw_header))
+            self._header.bind("<Configure>", self._on_header_configure)
         else:
             self._header = None
 
@@ -138,11 +148,11 @@ class InstanceList(tk.Frame):
         self._scrollbar = Scrollbar(
             self,
             orientation="vertical",
-            command=self._body.yview,
+            command=self._on_yview,
             surface_token=self._surface_token,
         )
         self._scrollbar.grid(row=body_row, column=1, sticky="ns")
-        self._body.configure(yscrollcommand=self._scrollbar.set)
+        self._body.configure(yscrollcommand=self._on_body_yscroll)
 
         self._last_width = 0
         self._body.bind("<Configure>", self._on_body_configure)
@@ -158,7 +168,26 @@ class InstanceList(tk.Frame):
 
     def destroy(self) -> None:
         theme.off_change(getattr(self, "_theme_callback", None))
+        for attr in ("_redraw_job", "_header_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
         super().destroy()
+
+    def _on_header_configure(self, _event=None) -> None:
+        if self._header_job is not None:
+            try:
+                self.after_cancel(self._header_job)
+            except tk.TclError:
+                pass
+        try:
+            self._header_job = self.after(60, self._draw_header)
+        except tk.TclError:
+            self._header_job = None
 
     def _on_theme_change(self) -> None:
         try:
@@ -187,7 +216,7 @@ class InstanceList(tk.Frame):
             return None
 
     def get_children(self, *_args) -> tuple[str, ...]:
-        return tuple(self._items)
+        return tuple(self._order)
 
     def item(self, iid: str, option: str | None = None):
         data = self._items.get(iid, {"text": "", "values": []})
@@ -199,39 +228,117 @@ class InstanceList(tk.Frame):
         return (self._selected,) if self._selected else ()
 
     def selection_set(self, iid: str) -> None:
-        if iid in self._items:
+        if iid in self._index_map:
             self._apply_selection(iid)
 
     def see(self, iid: str) -> None:
         self.selection_set(iid)
-        try:
-            index = list(self._items).index(iid)
-        except ValueError:
+        index = self._index_map.get(iid)
+        if index is None:
             return
-        total = max(len(self._items) * self.row_height, 1)
-        self._body.yview_moveto(max(0.0, (index * self.row_height) / total))
+        try:
+            top, bottom, total_h, visible_h = self._viewport_bounds()
+            row_top = index * self.row_height
+            row_bottom = row_top + self.row_height
+            if row_top >= top and row_bottom <= bottom:
+                return
+            if row_top < top:
+                target_y = row_top
+            elif row_bottom > bottom:
+                target_y = row_bottom - visible_h
+            else:
+                return
+            max_y = max(total_h - visible_h, 0)
+            target_y = max(0.0, min(float(target_y), float(max_y)))
+            if total_h > 0:
+                self._body.yview_moveto(target_y / total_h)
+            if self._rendered:
+                self._sync_viewport()
+        except tk.TclError:
+            pass
 
     def bind(self, sequence: str, func, add=None) -> None:  # noqa: A003
         if sequence == "<<TreeviewSelect>>":
             self._select_callbacks.append(func)
         return None
 
-    def yview(self, *_args) -> None:
-        return None
+    def yview(self, *_args):
+        return self._on_yview(*_args)
+
+    def _on_yview(self, *args):
+        result = None
+        try:
+            result = self._body.yview(*args)
+        except tk.TclError:
+            return result
+        self._sync_viewport()
+        return result
+
+    def _on_body_yscroll(self, first, last) -> None:
+        try:
+            self._scrollbar.set(first, last)
+        except tk.TclError:
+            pass
+        if not self._syncing_viewport:
+            self._sync_viewport()
 
     # ------------------------------------------------------------------ 数据
 
+    def set_rows(self, rows) -> None:
+        new_items: dict[str, dict] = {}
+        order: list[str] = []
+        for row in rows:
+            row = tuple(row)
+            iid = row[0]
+            text = row[1] if len(row) > 1 else ""
+            values = row[2] if len(row) >= 3 else ()
+            if iid not in new_items:
+                order.append(iid)
+            new_items[iid] = {
+                "text": text,
+                "values": list(values) if values else [],
+            }
+        self._items = new_items
+        self._order = order
+        self._index_map = {iid: index for index, iid in enumerate(order)}
+        self._data_rev += 1
+        self._layout_cache.clear()
+        self._action_boxes.clear()
+        self._hover = None
+        self._hover_action = None
+        if self._selected not in self._index_map:
+            self._selected = None
+        self._rendered.clear()
+        self._rendered_width = 0
+        self._last_signature = None
+        try:
+            self._body.delete("row")
+            width = max(self._body.winfo_width(), 10)
+            total_h = max(len(self._order) * self.row_height, self._visible_height())
+            self._body.configure(scrollregion=(0, 0, width, total_h))
+            self._body.yview_moveto(0.0)
+        except tk.TclError:
+            pass
+        self._schedule_redraw()
+
     def insert(self, _parent, _index, *, iid: str, text: str = "", values=(), **_kw) -> None:
+        if iid not in self._items:
+            self._order.append(iid)
+            self._index_map[iid] = len(self._order) - 1
         self._items[iid] = {
             "text": text,
             "values": list(values) if values else [],
         }
+        self._data_rev += 1
+        self._layout_cache.clear()
         self._last_signature = None
         self._schedule_redraw()
 
     def delete(self, *iids: str) -> None:
+        removed = False
         for iid in iids:
-            self._items.pop(iid, None)
+            if self._items.pop(iid, None) is not None:
+                removed = True
             self._action_boxes.pop(iid, None)
             if self._selected == iid:
                 self._selected = None
@@ -239,6 +346,14 @@ class InstanceList(tk.Frame):
                 self._hover = None
             if self._hover_action and self._hover_action[0] == iid:
                 self._hover_action = None
+        if removed:
+            remove_set = set(iids)
+            self._order = [iid for iid in self._order if iid not in remove_set]
+            self._index_map = {
+                iid: index for index, iid in enumerate(self._order)
+            }
+            self._data_rev += 1
+            self._layout_cache.clear()
         self._last_signature = None
         self._schedule_redraw()
 
@@ -246,8 +361,14 @@ class InstanceList(tk.Frame):
 
     def _schedule_redraw(self) -> None:
         if self._redraw_job is not None:
-            self.after_cancel(self._redraw_job)
-        self._redraw_job = self.after(16, self._redraw)
+            try:
+                self.after_cancel(self._redraw_job)
+            except tk.TclError:
+                pass
+        try:
+            self._redraw_job = self.after(16, self._redraw)
+        except tk.TclError:
+            self._redraw_job = None
 
     def flush_redraw(self) -> None:
         """取消挂起的重绘任务并立即同步绘制（供切页/启动遮罩时序使用）。"""
@@ -263,20 +384,126 @@ class InstanceList(tk.Frame):
             pass
 
     def _on_body_configure(self, event) -> None:
-        if abs(event.width - self._last_width) < 10:
+        width_changed = abs(event.width - self._last_width) >= 10
+        height_changed = abs(event.height - self._last_height) >= max(
+            self.row_height // 2, 1
+        )
+        if width_changed:
+            self._last_width = event.width
+            self._last_height = event.height
+            self._last_signature = None
+            self._schedule_redraw()
             return
-        self._last_width = event.width
-        self._last_signature = None
-        self._schedule_redraw()
+        if height_changed:
+            self._last_height = event.height
+            try:
+                width = max(
+                    self._rendered_width or self._body.winfo_width(), 10
+                )
+                visible_h = self._visible_height()
+                total_h = max(len(self._order) * self.row_height, visible_h)
+                self._body.configure(scrollregion=(0, 0, width, total_h))
+            except tk.TclError:
+                pass
+            self._sync_viewport()
+
+    def _visible_height(self) -> int:
+        try:
+            height = self._body.winfo_height()
+        except tk.TclError:
+            height = 1
+        if height <= 1:
+            height = max(height, self.row_height * 12)
+        return max(height, 1)
+
+    def _viewport_bounds(self) -> tuple[float, float, int, int]:
+        total_rows = len(self._order)
+        visible_h = self._visible_height()
+        total_h = max(total_rows * self.row_height, visible_h)
+        try:
+            first_frac, last_frac = self._body.yview()
+        except tk.TclError:
+            first_frac, last_frac = 0.0, 1.0
+        top = max(0.0, float(first_frac) * total_h)
+        bottom = float(last_frac) * total_h
+        if bottom <= top:
+            bottom = top + visible_h
+        try:
+            raw_h = self._body.winfo_height()
+        except tk.TclError:
+            raw_h = 1
+        if raw_h <= 1:
+            bottom = top + visible_h
+        bottom = max(bottom, top + 1.0)
+        return top, bottom, total_h, visible_h
+
+    def _visible_index_range(self) -> tuple[int, int]:
+        total_rows = len(self._order)
+        if total_rows <= 0:
+            return 0, 0
+        top, bottom, _total_h, _visible_h = self._viewport_bounds()
+        overscan = 5
+        start = max(0, int(top // self.row_height) - overscan)
+        end = min(
+            total_rows,
+            int((bottom + self.row_height - 1) // self.row_height) + overscan,
+        )
+        if end < start:
+            end = start
+        return start, end
+
+    def _paint_range(self, start: int, end: int, width: int) -> None:
+        limit = min(end, len(self._order))
+        for index in range(start, limit):
+            iid = self._order[index]
+            data = self._items.get(iid)
+            if data is None:
+                continue
+            self._paint_row(index, iid, data, width)
+            self._rendered[index] = iid
+
+    def _sync_viewport(self) -> None:
+        if self._syncing_viewport:
+            return
+        if self._rendered_width <= 0 or not self._order:
+            return
+        self._syncing_viewport = True
+        try:
+            canvas = self._body
+            width = self._rendered_width
+            start, end = self._visible_index_range()
+            for old_index, old_iid in list(self._rendered.items()):
+                if old_index < start or old_index >= end:
+                    try:
+                        canvas.delete(f"row:{old_iid}")
+                    except tk.TclError:
+                        pass
+                    self._action_boxes.pop(old_iid, None)
+                    if self._hover == old_iid:
+                        self._hover = None
+                    if self._hover_action and self._hover_action[0] == old_iid:
+                        self._hover_action = None
+                    self._rendered.pop(old_index, None)
+            for index in range(start, min(end, len(self._order))):
+                if index in self._rendered:
+                    continue
+                iid = self._order[index]
+                data = self._items.get(iid)
+                if data is None:
+                    continue
+                self._paint_row(index, iid, data, width)
+                self._rendered[index] = iid
+        finally:
+            self._syncing_viewport = False
 
     def _actions_total_width(self) -> int:
         if not self.actions:
-            return 22 if self.show_chevron else 0
+            return 26 if self.show_chevron else 0
         total = 12
         for _key, label_text, _style in self.actions:
-            btn_w = max(self._font_btn.measure(label_text) + 20, int(44 * self.scale))
+            btn_w = max(self._font_btn.measure(label_text) + 18, int(44 * self.scale))
             total += btn_w + 6
-        return total
+        return total + 4
 
     def _paint_row(self, index: int, iid: str, data: dict, width: int) -> None:
         canvas = self._body
@@ -393,21 +620,21 @@ class InstanceList(tk.Frame):
 
     def _refresh_row(self, iid: str) -> None:
         canvas = self._body
-        if iid not in self._items:
+        index = self._index_map.get(iid)
+        if index is None or index not in self._rendered:
             return
         try:
             canvas.delete(f"row:{iid}")
         except tk.TclError:
             return
-        index = list(self._items).index(iid)
-        width = max(canvas.winfo_width(), 10)
+        width = self._rendered_width or max(canvas.winfo_width(), 10)
         self._paint_row(index, iid, self._items[iid], width)
 
     def _redraw(self) -> None:
         self._redraw_job = None
         canvas = self._body
         width = max(canvas.winfo_width(), 10)
-        signature = (width, len(self._items), theme.dark())
+        signature = (width, len(self._order), theme.dark(), self._data_rev)
         if signature == getattr(self, "_last_signature", None):
             for iid in {self._selected, self._hover}:
                 if iid:
@@ -415,26 +642,47 @@ class InstanceList(tk.Frame):
             return
         self._last_signature = signature
         canvas.delete("row")
+        self._rendered.clear()
         self._action_boxes.clear()
-        for index, (iid, data) in enumerate(self._items.items()):
-            self._paint_row(index, iid, data, width)
-        visible = max(canvas.winfo_height(), self.row_height)
-        canvas.configure(scrollregion=(0, 0, width, max(len(self._items) * self.row_height, visible)))
+        self._rendered_width = 0
+        visible = self._visible_height()
+        total_h = max(len(self._order) * self.row_height, visible)
+        canvas.configure(scrollregion=(0, 0, width, total_h))
         if self._header is not None:
             self._draw_header(width)
+        self._rendered_width = width
+        start, end = self._visible_index_range()
+        self._paint_range(start, end, width)
 
     def _column_layout(self, avail_width: int, slots: int) -> list[tuple[int, int]]:
         if slots <= 0 or self.subtitle_mode:
             return []
+        key = (avail_width, slots, self._data_rev)
+        cached = self._layout_cache.get(key)
+        if cached is not None:
+            return cached
         base = list(self.column_widths[1:])[:slots]
-        needed = []
+        items = list(self._items.values())
+        needed: list[int] = []
         for index in range(slots):
             font = self._font_mono if index in self.mono_columns else self._font_value
-            longest = 0
-            for data in self._items.values():
-                values = data["values"]
-                if index < len(values):
-                    longest = max(longest, font.measure(str(values[index])))
+            if len(items) <= 40:
+                candidates = [
+                    str(data["values"][index])
+                    for data in items
+                    if index < len(data["values"])
+                ]
+                longest = max((font.measure(text) for text in candidates), default=0)
+            else:
+                ranked: list[tuple[int, str]] = []
+                for data in items:
+                    values = data["values"]
+                    if index < len(values):
+                        text = str(values[index])
+                        ranked.append((len(text), text))
+                ranked.sort(key=lambda pair: pair[0], reverse=True)
+                samples = [text for _length, text in ranked[:12]]
+                longest = max((font.measure(text) for text in samples), default=0)
             needed.append(longest + 24)
         widths = [max(b, n) for b, n in zip(base, needed)]
         available = max(avail_width - 170, 120)
@@ -449,15 +697,20 @@ class InstanceList(tk.Frame):
             layout.append((right, slot_width))
             right -= slot_width // 2
         layout.reverse()
+        self._layout_cache[key] = layout
         return layout
 
     def _fit_text(self, text: str, font, limit: int) -> str:
-        original = text
-        while text and font.measure(text) > limit:
-            text = text[:-1]
-        if text != original:
-            text = (text[:-1] + "…") if len(text) > 1 else "…"
-        return text
+        if not text or font.measure(text) <= limit:
+            return text
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if font.measure(text[:mid] + "…") <= limit:
+                low = mid
+            else:
+                high = mid - 1
+        return text[:low] + "…"
 
     def _draw_row_text(self, data: dict, x: int, y: int, avail_width: int, tag: str = "row") -> None:
         canvas = self._body
@@ -515,6 +768,12 @@ class InstanceList(tk.Frame):
             )
 
     def _draw_header(self, width: int | None = None) -> None:
+        if self._header_job is not None:
+            try:
+                self.after_cancel(self._header_job)
+            except tk.TclError:
+                pass
+        self._header_job = None
         if self._header is None:
             return
         canvas = self._header
@@ -562,9 +821,8 @@ class InstanceList(tk.Frame):
             return None
         y = self._body.canvasy(event_y)
         index = int(y // self.row_height)
-        items = list(self._items)
-        if 0 <= index < len(items):
-            return items[index]
+        if 0 <= index < len(self._order):
+            return self._order[index]
         return None
 
     def _action_at(self, iid: str | None, event_x: int, event_y: int) -> str | None:
@@ -638,7 +896,11 @@ class InstanceList(tk.Frame):
             self._refresh_row(target)
 
     def _scroll_rows(self, rows: int) -> None:
-        self._body.yview_scroll(rows * self.row_height, "units")
+        try:
+            self._body.yview_scroll(rows * self.row_height, "units")
+        except tk.TclError:
+            return
+        self._sync_viewport()
 
     def _on_wheel(self, event) -> None:
         if not event.delta:

@@ -272,3 +272,110 @@ def test_poll_device_token_cancelled_stops_immediately(monkeypatch):
     assert "已取消登录" in str(excinfo.value)
     assert len(calls) == 1
     assert sleep_calls == [5]
+
+
+def test_danger_confirm_created_while_owner_iconic_stays_on_screen_and_restores():
+    import re
+
+    from gelauncher.ui.confirm import DangerConfirmDialog
+
+    root = tk.Tk()
+    root.geometry("520x360+100+100")
+    root.deiconify()
+    root.update()
+    dialog = None
+    try:
+        root.iconify()
+        assert _wait_until(root, lambda: root.state() == "iconic")
+        _pump(root, 0.1)
+        dialog = DangerConfirmDialog(root, title="t", message="m")
+        _pump(root, 0.25)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        match = re.match(r"\d+x\d+\+(-?\d+)\+(-?\d+)", dialog.geometry())
+        assert match
+        x, y = int(match.group(1)), int(match.group(2))
+        assert x >= 0 and y >= 0
+        assert x < sw and y < sh
+
+        main_hwnd = _hwnd(root)
+        _user32.PostMessageW(
+            wintypes.HWND(main_hwnd), WM_SYSCOMMAND, SC_RESTORE, 0
+        )
+        assert _wait_until(root, lambda: root.state() == "normal")
+        assert _wait_until(root, lambda: root.grab_current() is dialog)
+        assert _wait_until(
+            root, lambda: dialog.winfo_exists() and dialog.winfo_viewable()
+        )
+        dialog_hwnd = _hwnd(dialog)
+        assert _wait_until(
+            root,
+            lambda: bool(_user32.IsWindowVisible(wintypes.HWND(dialog_hwnd))),
+        )
+        x, y = dialog.winfo_x(), dialog.winfo_y()
+        w, h = dialog.winfo_width(), dialog.winfo_height()
+        assert x >= 0 and y >= 0
+        assert x + w <= sw and y + h <= sh
+        root_cx = root.winfo_rootx() + root.winfo_width() // 2
+        dialog_cx = x + w // 2
+        root_cy = root.winfo_rooty() + root.winfo_height() // 2
+        dialog_cy = y + h // 2
+        assert abs(dialog_cx - root_cx) <= 60
+        assert abs(dialog_cy - root_cy) <= 60
+    finally:
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.destroy()
+            except tk.TclError:
+                pass
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+
+def test_close_later_releases_grab_and_is_not_resurrected(modal_pair):
+    from gelauncher.ui.widgets import _restore_owner_dialogs, close_later
+
+    root, dlg = modal_pair
+    assert root.grab_current() is dlg
+    close_later(dlg)
+    assert getattr(dlg, "_closing", False) is True
+    assert root.grab_current() is None
+    _restore_owner_dialogs(root)
+    assert root.grab_current() is None
+    _pump(root, 0.02)
+    assert not dlg.winfo_exists() or not dlg.winfo_viewable()
+    assert _wait_until(root, lambda: not dlg.winfo_exists(), timeout=1.0)
+
+
+def test_poll_launch_crashed_does_not_block_stopped_and_keeps_schedule():
+    import queue
+
+    from gelauncher.ui import app as ui_app
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        app = ui_app.LauncherApp.__new__(ui_app.LauncherApp)
+        app.root = root
+        app.messages = queue.Queue()
+        app.pages = {}
+        app.processes = {"root|a1.0.4": object()}
+        app.log_windows = {}
+        calls = []
+        app._show_launch_failure = lambda *a, **k: calls.append((a, k))
+        key = "root|a1.0.4"
+        app.messages.put(("launch_crashed", "a1.0.4", 1, "missing.log"))
+        app.messages.put(("stopped", key))
+        app._poll()
+        assert key not in app.processes
+        assert calls == []
+        assert root.tk.call("after", "info")
+        root.update()
+        assert calls
+    finally:
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass

@@ -1682,6 +1682,16 @@ def button(master, text: str, command, *, accent: bool = False, danger: bool = F
 def close_later(window, delay: int = 120) -> None:
     """先隐藏、稍后再销毁，避开 CTkButton 悬停回调撞上已销毁控件。"""
     try:
+        window._closing = True
+    except Exception:  # noqa: BLE001
+        pass
+    grab_release = getattr(window, "grab_release", None)
+    if callable(grab_release):
+        try:
+            grab_release()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
         window.withdraw()
     except Exception:  # noqa: BLE001
         pass
@@ -1842,6 +1852,8 @@ def _restore_owner_dialogs(owner) -> None:
                 continue
             if not getattr(dlg, "_revealed", False):
                 continue
+            if getattr(dlg, "_closing", False):
+                continue
             matched.append(dlg)
         except Exception:  # noqa: BLE001
             continue
@@ -1849,6 +1861,31 @@ def _restore_owner_dialogs(owner) -> None:
         try:
             from gelauncher.ui import winframe
 
+            needs_recenter = getattr(dlg, "_needs_recenter", False)
+            if not needs_recenter:
+                try:
+                    dx, dy = dlg.winfo_x(), dlg.winfo_y()
+                    dw, dh = dlg.winfo_width(), dlg.winfo_height()
+                    sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+                    if (
+                        dx < -10000
+                        or dy < -10000
+                        or dx + 40 < 0
+                        or dy + 40 < 0
+                        or dx >= sw
+                        or dy >= sh
+                        or (dw > 0 and dx + dw <= 0)
+                        or (dh > 0 and dy + dh <= 0)
+                    ):
+                        needs_recenter = True
+                except Exception:  # noqa: BLE001
+                    needs_recenter = False
+            if needs_recenter:
+                try:
+                    dlg._needs_recenter = False
+                    dlg.center_on_parent()
+                except Exception:  # noqa: BLE001
+                    pass
             winframe.ensure_window_visible_enabled(dlg)
             dlg.withdraw()
             dlg.deiconify()
@@ -1910,9 +1947,15 @@ class Dialog(ctk.CTkToplevel):
         super().__init__(master, **kwargs)
         self._owner = owner
         self._wants_modal = False
+        self._needs_recenter = False
         _ACTIVE_DIALOGS.append(self)
         if owner is not None:
             _install_dialog_owner_observers(owner)
+            try:
+                if owner.state() == "iconic" or not owner.winfo_viewable():
+                    self._needs_recenter = True
+            except Exception:  # noqa: BLE001
+                pass
         try:
             self.withdraw()
             tk.Toplevel.configure(self, bg=theme.color(theme.BG))
@@ -2028,6 +2071,14 @@ class Dialog(ctk.CTkToplevel):
         except tk.TclError:
             return
         try:
+            owner = getattr(self, "_owner", None)
+            if owner is not None and (
+                owner.state() == "iconic" or not owner.winfo_viewable()
+            ):
+                self._needs_recenter = True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             self.update_idletasks()
             self.center_on_parent()
             self._sync_dwm_callback()
@@ -2047,17 +2098,29 @@ class Dialog(ctk.CTkToplevel):
             ch = getattr(self, "_current_height", 0) or 0
             scaled_w = int(self._apply_window_scaling(cw)) if cw > 0 else 0
             scaled_h = int(self._apply_window_scaling(ch)) if ch > 0 else 0
-            width = max(scaled_w, self.winfo_reqwidth(), 1)
-            height = max(scaled_h, self.winfo_reqheight(), 1)
+            screen_w = self.winfo_screenwidth()
+            screen_h = self.winfo_screenheight()
+            width = min(max(scaled_w, self.winfo_reqwidth(), 1), max(screen_w - 24, 1))
+            height = min(max(scaled_h, self.winfo_reqheight(), 1), max(screen_h - 60, 1))
             parent = self.master
             root = parent.winfo_toplevel() if hasattr(parent, "winfo_toplevel") else parent
             px, py = root.winfo_rootx(), root.winfo_rooty()
             pw, ph = root.winfo_width(), root.winfo_height()
-            if pw <= 1 or ph <= 1:
+            try:
+                state = root.state()
+                viewable = bool(root.winfo_viewable())
+            except Exception:  # noqa: BLE001
+                state, viewable = "", False
+            if (
+                state == "iconic"
+                or not viewable
+                or pw <= 1
+                or ph <= 1
+                or px < -10000
+                or py < -10000
+            ):
                 px, py = 0, 0
-                pw, ph = self.winfo_screenwidth(), self.winfo_screenheight()
-            screen_w = self.winfo_screenwidth()
-            screen_h = self.winfo_screenheight()
+                pw, ph = screen_w, screen_h
             x = px + (pw - width) // 2
             y = py + (ph - height) // 2
             x = max(12, min(x, max(screen_w - width - 12, 12)))

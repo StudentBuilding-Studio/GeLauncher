@@ -86,6 +86,51 @@ class LaunchPlan:
         return " ".join(self.command)
 
 
+def is_expected_legacy_exit(
+    plan: LaunchPlan,
+    returncode: int,
+    *,
+    elapsed_s: float,
+    log_path: Path | None = None,
+) -> bool:
+    """识别 AlphaVanillaTweaker 关窗时硬编码 System.exit(1) 的正常退出。"""
+    if returncode != 1 or elapsed_s < 3.0:
+        return False
+    command_text = " ".join(str(part) for part in plan.command)
+    legacy_args = plan.version.minecraft_arguments or ""
+    if "net.minecraft.launchwrapper.AlphaVanillaTweaker" not in command_text and (
+        "net.minecraft.launchwrapper.AlphaVanillaTweaker" not in legacy_args
+    ):
+        return False
+    if log_path is None:
+        return False
+    log_path = Path(log_path)
+    if not log_path.is_file():
+        return False
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    markers = (
+        "Launching wrapped minecraft",
+        "Found likely Minecraft candidate",
+        "Starting up SoundSystem",
+    )
+    fatal_markers = (
+        "Exception in thread",
+        "Error: Could not find or load main class",
+        "UnsupportedClassVersionError",
+        "UnsatisfiedLinkError",
+        "A fatal error has been detected by the Java Runtime Environment",
+        "# Problematic frame:",
+    )
+    if not any(marker in text for marker in markers):
+        return False
+    if any(marker in text for marker in fatal_markers):
+        return False
+    return True
+
+
 def _natives_target_dir(version: VersionJson, base_dir: Path) -> Path:
     """决定 natives 解压到哪个目录（26.x 起需要放进 ``<natives>/java`` 子目录）。
 
@@ -417,7 +462,12 @@ class _RotatingSink:
             pass
 
 
-def _pump(stream: TextIO, sink, on_line: Callable[[str], None] | None) -> None:
+def _pump(
+    stream: TextIO,
+    sink,
+    on_line: Callable[[str], None] | None,
+    close_sink: bool = False,
+) -> None:
     formatter = GameOutputFormatter()
 
     def emit(text: str) -> None:
@@ -431,22 +481,30 @@ def _pump(stream: TextIO, sink, on_line: Callable[[str], None] | None) -> None:
             sink.flush()
 
     try:
-        for line in stream:
-            raw = line.rstrip("\r\n")
-            try:
-                text = formatter.feed(raw)
-            except Exception:  # noqa: BLE001 - 格式化失败就原样透传
-                text = raw
-            if text is not None:
-                emit(text)
         try:
-            leftovers = formatter.flush()
-        except Exception:  # noqa: BLE001
-            leftovers = []
-        for leftover in leftovers:
-            emit(leftover)
-    except (ValueError, OSError):
-        pass  # 进程退出时管道关掉是正常的
+            for line in stream:
+                raw = line.rstrip("\r\n")
+                try:
+                    text = formatter.feed(raw)
+                except Exception:  # noqa: BLE001 - 格式化失败就原样透传
+                    text = raw
+                if text is not None:
+                    emit(text)
+            try:
+                leftovers = formatter.flush()
+            except Exception:  # noqa: BLE001
+                leftovers = []
+            for leftover in leftovers:
+                emit(leftover)
+        except (ValueError, OSError):
+            pass  # 进程退出时管道关掉是正常的
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+        if close_sink and sink is not None:
+            sink.close()
 
 
 def run(
@@ -480,11 +538,17 @@ def run(
 
     assert process.stdout is not None
     pump = threading.Thread(
-        target=_pump, args=(process.stdout, sink, on_line), daemon=True
+        target=_pump,
+        args=(process.stdout, sink, on_line, not wait),
+        daemon=True,
     )
     pump.start()
 
     if not wait:
+        try:
+            process._log_pump = pump  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
         return process
 
     returncode = process.wait()

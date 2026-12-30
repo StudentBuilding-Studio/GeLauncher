@@ -13,10 +13,45 @@ from gelauncher.ui.instance_list import InstanceList
 from gelauncher.ui.widgets import Dialog, close_later, Combo, button, label
 
 
+def version_type_label(value) -> str:
+    text = str(value or "")
+    if text == "release":
+        return "正式版"
+    if text == "snapshot":
+        return "快照"
+    if text.startswith("old_"):
+        return "远古版"
+    return text
+
+
+def format_release_time(value) -> str:
+    text = str(value or "")
+    if len(text) >= 10:
+        head = text[:10]
+        if (
+            head[4] == "-"
+            and head[7] == "-"
+            and head[:4].isdigit()
+            and head[5:7].isdigit()
+            and head[8:10].isdigit()
+        ):
+            return head
+    return ""
+
+
+_type_label = version_type_label
+_format_release_time = format_release_time
+
+
 class VanillaInstallDialog(Dialog):
     """列出官方所有版本（正式版 / 快照），选中一个交给启动器安装。"""
 
-    MODES = (("正式版", "release"), ("快照", "snapshot"), ("全部", None))
+    MODES = (
+        ("正式版", "release"),
+        ("快照", "snapshot"),
+        ("远古版", "old"),
+        ("全部", None),
+    )
 
     def __init__(self, parent: tk.Misc, app, on_choose) -> None:
         super().__init__(parent)
@@ -32,6 +67,8 @@ class VanillaInstallDialog(Dialog):
         self._poll_after: str | None = None
         self._pending: tuple[str, object] | None = None
         self._fetch_seq = 0
+        self._filter_job = None
+        self._last_filter_keyword = ""
 
         toolbar = ctk.CTkFrame(self, fg_color="transparent")
         toolbar.pack(fill="x", padx=14, pady=(14, 6))
@@ -52,7 +89,9 @@ class VanillaInstallDialog(Dialog):
             side="left", padx=(6, 0)
         )
         self.filter_entry = toolbar.winfo_children()[-1]
-        self.filter_entry.bind("<KeyRelease>", lambda _e: self.refresh_rows())
+        self.filter_entry.bind(
+            "<KeyRelease>", lambda _e: self._schedule_filter_refresh()
+        )
         button(toolbar, "刷新列表", lambda: self.fetch(force=True)).pack(side="right")
 
         body = ctk.CTkFrame(self, fg_color="transparent")
@@ -155,6 +194,12 @@ class VanillaInstallDialog(Dialog):
         self._poll_after = self.after(80, self._poll)
 
     def destroy(self) -> None:
+        if self._filter_job is not None:
+            try:
+                self.after_cancel(self._filter_job)
+            except tk.TclError:
+                pass
+            self._filter_job = None
         if self._poll_after is not None:
             try:
                 self.after_cancel(self._poll_after)
@@ -201,19 +246,31 @@ class VanillaInstallDialog(Dialog):
             return
         kind = self._current_kind()
         keyword = self.filter_var.get().strip().lower()
-        self.tree.delete(*self.tree.get_children())
+        self._last_filter_keyword = keyword
+        rows: list[tuple[str, str, tuple[str, str]]] = []
         for item in self.all_versions:
-            if kind and item.type != kind:
+            item_type = str(item.type or "")
+            if kind == "release" and item.type != "release":
+                continue
+            if kind == "snapshot" and item.type != "snapshot":
+                continue
+            if kind == "old" and not (
+                item.type in ("old_alpha", "old_beta") or item_type.startswith("old_")
+            ):
                 continue
             if keyword and keyword not in item.id.lower():
                 continue
-            self.tree.insert(
-                "",
-                "end",
-                iid=item.id,
-                text=item.id,
-                values=("正式版" if item.type == "release" else item.type, item.release_time or ""),
+            rows.append(
+                (
+                    item.id,
+                    item.id,
+                    (
+                        version_type_label(item.type),
+                        format_release_time(item.release_time),
+                    ),
+                )
             )
+        self.tree.set_rows(rows)
         children = self.tree.get_children()
         if children:
             self.tree.selection_set(children[0])
@@ -222,6 +279,25 @@ class VanillaInstallDialog(Dialog):
             self._sync_instance_name()
         else:
             self.install_button.configure(state="disabled")
+
+    def _schedule_filter_refresh(self) -> None:
+        keyword = self.filter_var.get().strip().lower()
+        if keyword == self._last_filter_keyword:
+            return
+        if self._filter_job is not None:
+            try:
+                self.after_cancel(self._filter_job)
+            except tk.TclError:
+                pass
+        self._last_filter_keyword = keyword
+        try:
+            self._filter_job = self.after(120, self._run_filter_refresh)
+        except tk.TclError:
+            self._filter_job = None
+
+    def _run_filter_refresh(self) -> None:
+        self._filter_job = None
+        self.refresh_rows()
 
     def install_selected(self) -> None:
         if not self.ready:

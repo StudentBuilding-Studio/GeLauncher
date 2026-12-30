@@ -12,6 +12,7 @@ from __future__ import annotations
 import queue
 import re
 import threading
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 import traceback
@@ -38,7 +39,13 @@ from gelauncher.core.install_loader import (  # noqa: F401  （install_forge 仍
 )
 from gelauncher.core.install_vanilla import install_version
 from gelauncher.core.java import installed_javas
-from gelauncher.core.launch import redact_command, LaunchOptions, prepare, run
+from gelauncher.core.launch import (
+    LaunchOptions,
+    is_expected_legacy_exit,
+    prepare,
+    redact_command,
+    run,
+)
 from gelauncher.core.layout import GameLayout
 from gelauncher.ui.log_window import LogWindow
 from gelauncher.ui.pages import AccountsPage, SettingsPage, VersionsPage
@@ -1085,14 +1092,15 @@ class LauncherApp:
         key = self.instance_key(version_id)
 
         def work() -> None:
+            log_path = self.layout.root / "logs" / f"gelauncher-{version_id}.log"
             try:
                 self.messages.put(("log", key, f"[LAUNCHER] 账号：{self.config.selected_account}"))
                 account = self.designated_account()
                 plan = prepare(build_options(account))
                 for warning in plan.warnings:
                     self.messages.put(("log", key, f"[WARN] {warning}"))
-                log_path = self.layout.root / "logs" / f"gelauncher-{version_id}.log"
                 self.messages.put(("log", key, f"[LAUNCHER] 日志文件：{log_path}"))
+                started_at = time.monotonic()
                 process = run(
                     plan,
                     log_path=log_path,
@@ -1131,19 +1139,57 @@ class LauncherApp:
             # 等待游戏退出放到另一个线程：游戏跑着的时候界面不能被 busy 锁住
             def waiter() -> None:
                 code = process.wait()
-                self.messages.put(("log", key, f"[LAUNCHER] 游戏退出，退出码 {code}"))
-                self.messages.put(("log_status", key, f"已退出（退出码 {code}）"))
-                self.messages.put(("status", f"{version_id} 已退出（退出码 {code}）"))
-                if code != 0:
+                elapsed_s = time.monotonic() - started_at
+                pump = getattr(process, "_log_pump", None)
+                if pump is not None:
+                    try:
+                        pump.join(timeout=0.5)
+                    except Exception:  # noqa: BLE001
+                        pass
+                expected_legacy = is_expected_legacy_exit(
+                    plan, code, elapsed_s=elapsed_s, log_path=log_path
+                )
+                if code == 0 or expected_legacy:
+                    if expected_legacy:
+                        self.messages.put(
+                            (
+                                "log",
+                                key,
+                                f"[LAUNCHER] 游戏已退出（退出码 {code}，兼容层正常退出）",
+                            )
+                        )
+                    else:
+                        self.messages.put(
+                            ("log", key, f"[LAUNCHER] 游戏已退出（退出码 {code}）")
+                        )
+                    self.messages.put(("log_status", key, "已退出"))
+                    self.messages.put(("status", f"{version_id} 已退出"))
+                    self.messages.put(("stopped", key))
+                    if expected_legacy:
+                        self.log_app(
+                            f"实例按兼容层正常退出：{version_id}（退出码 {code}）",
+                            level="INFO",
+                            scope="launch",
+                        )
+                else:
+                    self.messages.put(
+                        ("log", key, f"[LAUNCHER] 游戏退出，退出码 {code}")
+                    )
+                    self.messages.put(
+                        ("log_status", key, f"已退出（退出码 {code}）")
+                    )
+                    self.messages.put(
+                        ("status", f"{version_id} 已退出（退出码 {code}）")
+                    )
                     self.log_app(
                         f"实例异常退出：{version_id}（退出码 {code}）",
                         level="WARN",
                         scope="launch",
                     )
+                    self.messages.put(("stopped", key))
                     self.messages.put(
                         ("launch_crashed", version_id, code, str(log_path))
                     )
-                self.messages.put(("stopped", key))
 
             threading.Thread(target=waiter, daemon=True).start()
 
@@ -1792,6 +1838,7 @@ class LauncherApp:
                 pass
             self.app_log_window = None
         self.app_logger.close()
+        single_instance.release()
         self.root.destroy()
 
     def _show_launch_failure(
@@ -1844,9 +1891,15 @@ class LauncherApp:
                     pass
 
     def _poll(self) -> None:
+        deferred: list[tuple] = []
         try:
-            while True:
-                message = self.messages.get_nowait()
+            processed = 0
+            while processed < 200:
+                try:
+                    message = self.messages.get_nowait()
+                except queue.Empty:
+                    break
+                processed += 1
                 kind = message[0]
                 if kind == "log":
                     _, version_id, text = message
@@ -2011,20 +2064,47 @@ class LauncherApp:
                             )
                             self.open_update_dialog(info)
                 elif kind == "launch_failed":
-                    self._show_launch_failure(
-                        message[1], message[2], message[3], crashed=False
+                    deferred.append(
+                        ("launch_failed", message[1], message[2], message[3])
                     )
                 elif kind == "launch_crashed":
-                    self._show_launch_failure(
-                        message[1], "", message[3], crashed=True, code=message[2]
+                    deferred.append(
+                        ("launch_crashed", message[1], message[2], message[3])
                     )
                 elif kind == "error":
                     self.set_status(message[1])
                 elif kind == "idle":
                     self.busy = False
-        except queue.Empty:
-            pass
-        self.root.after(80, self._poll)
+        finally:
+            try:
+                if self.root.winfo_exists():
+                    remaining = not self.messages.empty()
+                    self.root.after(16 if remaining else 80, self._poll)
+            except tk.TclError:
+                pass
+            except Exception:  # noqa: BLE001
+                pass
+        if deferred:
+
+            def _show_deferred() -> None:
+                try:
+                    for item in deferred:
+                        if item[0] == "launch_failed":
+                            self._show_launch_failure(
+                                item[1], item[2], item[3], crashed=False
+                            )
+                        else:
+                            self._show_launch_failure(
+                                item[1], "", item[3], crashed=True, code=item[2]
+                            )
+                except tk.TclError:
+                    pass
+
+            try:
+                if self.root.winfo_exists():
+                    self.root.after_idle(_show_deferred)
+            except tk.TclError:
+                pass
 
 
 def _make_splash(root: tk.Misc) -> tk.Toplevel | None:

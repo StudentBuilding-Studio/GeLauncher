@@ -54,6 +54,10 @@ class VersionsPage(Page):
         self.rowconfigure(0, weight=1)
         self.current: str | None = None
         self.filter_var = tk.StringVar()
+        self._cached_version_rows: list[tuple[str, str, tuple]] = []
+        self._scan_fingerprint = None
+        self._filter_job = None
+        self._last_filter_keyword = ""
 
         self.list_frame = ctk.CTkFrame(self, fg_color="transparent")
         self.detail_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -114,7 +118,9 @@ class VersionsPage(Page):
         label(toolbar, "过滤").grid(row=0, column=0, padx=(0, 6))
         filter_entry = ctk.CTkEntry(toolbar, textvariable=self.filter_var, width=180)
         filter_entry.grid(row=0, column=1, sticky="w")
-        filter_entry.bind("<KeyRelease>", lambda _e: self.refresh())
+        filter_entry.bind(
+            "<KeyRelease>", lambda _e: self._schedule_filter_refresh()
+        )
         button(toolbar, "安装原版…", self._install_vanilla).grid(
             row=0, column=2, padx=(10, 0)
         )
@@ -254,16 +260,11 @@ class VersionsPage(Page):
         self.app.remove_game_dir(directory)
 
     def refresh_dirs(self) -> None:
-        self.dir_tree.delete(*self.dir_tree.get_children())
+        rows: list[tuple[str, str, tuple[str]]] = []
         for directory in self.app.config.game_dirs:
             label = Path(directory).name or directory
-            self.dir_tree.insert(
-                "",
-                "end",
-                iid=directory,
-                text=label,
-                values=(directory,),
-            )
+            rows.append((directory, label, (directory,)))
+        self.dir_tree.set_rows(rows)
         current = str(self.app.layout.root)
         if current in self.dir_tree.get_children():
             self.dir_tree.selection_set(current)
@@ -348,58 +349,105 @@ class VersionsPage(Page):
 
     def refresh(self, select: str | None = None, force: bool = True) -> None:
         layout = self.app.layout
-        fingerprint = (str(layout.root), tuple(layout.installed_versions()), self.filter_var.get())
-        if not force and fingerprint == getattr(self, "_fingerprint", None):
-            return
-        self._fingerprint = fingerprint
-        self.tree.delete(*self.tree.get_children())
+        directories = tuple(layout.installed_versions())
+        scan_fingerprint = (str(layout.root), directories)
         self.dir_hint_var.set(f"当前目录：{layout.root}")
         if not layout.root.is_dir():
+            self._scan_fingerprint = scan_fingerprint
+            self._cached_version_rows = []
+            self.tree.set_rows([])
+            self._last_filter_keyword = self.filter_var.get().strip().lower()
             self.app.set_status(f"游戏目录不存在：{layout.root}")
             return
-        keyword = self.filter_var.get().strip().lower()
-        count = 0
-        for version_id in layout.installed_versions():
-            if keyword and keyword not in version_id.lower():
-                continue
-            try:
-                version = layout.load_json(version_id)
-            except VersionJsonError as exc:
-                self.tree.insert(
-                    "",
-                    "end",
-                    iid=version_id,
-                    text=f"{version_id}（JSON 有问题）",
-                    values=("?", "?", "?"),
-                )
-                self.app.notify(f"{version_id} 的 JSON 有问题：{exc}")
-                continue
-            from gelauncher.core.install_loader import LOADER_LABELS, installed_loaders
-
-            loaders_map = installed_loaders(layout, version_id)
-            if loaders_map:
-                loader_disp = " + ".join(
-                    f"{LOADER_LABELS.get(k, k)} {v}".strip() for k, v in loaders_map.items()
-                )
-            else:
-                loader_disp = detect_loader(version)
-            self.tree.insert(
-                "",
-                "end",
-                iid=version_id,
-                text=version_id,
-                values=(
-                    layout.actual_version(version_id),
-                    loader_disp,
-                    version.required_java_version() or "?",
-                ),
+        if force or scan_fingerprint != self._scan_fingerprint:
+            self._scan_fingerprint = scan_fingerprint
+            self._cached_version_rows = []
+            from gelauncher.core.install_loader import (
+                LOADER_LABELS,
+                installed_loaders,
             )
-            count += 1
-        self.app.set_status(f"共 {count} 个实例")
+
+            for version_id in directories:
+                try:
+                    version = layout.load_json(version_id)
+                except VersionJsonError as exc:
+                    self._cached_version_rows.append(
+                        (
+                            version_id,
+                            f"{version_id}（JSON 有问题）",
+                            ("?", "?", "?"),
+                        )
+                    )
+                    self.app.notify(f"{version_id} 的 JSON 有问题：{exc}")
+                    continue
+                loaders_map = installed_loaders(layout, version_id)
+                if loaders_map:
+                    loader_disp = " + ".join(
+                        f"{LOADER_LABELS.get(k, k)} {v}".strip()
+                        for k, v in loaders_map.items()
+                    )
+                else:
+                    loader_disp = detect_loader(version)
+                self._cached_version_rows.append(
+                    (
+                        version_id,
+                        version_id,
+                        (
+                            layout.actual_version(version_id),
+                            loader_disp,
+                            version.required_java_version() or "?",
+                        ),
+                    )
+                )
+        self._render_version_rows(select=select)
+
+    def _render_version_rows(self, select: str | None = None) -> None:
+        keyword = self.filter_var.get().strip().lower()
+        self._last_filter_keyword = keyword
+        if keyword:
+            filtered = [
+                row
+                for row in self._cached_version_rows
+                if keyword in row[0].lower()
+            ]
+        else:
+            filtered = list(self._cached_version_rows)
+        self.tree.set_rows(filtered)
+        self.app.set_status(f"共 {len(filtered)} 个实例")
         # 刚装完的版本要能一眼看到：选中并滚到它
         if select and select in self.tree.get_children():
             self.tree.selection_set(select)
             self.tree.see(select)
+
+    def _schedule_filter_refresh(self) -> None:
+        keyword = self.filter_var.get().strip().lower()
+        if keyword == self._last_filter_keyword:
+            return
+        if self._filter_job is not None:
+            try:
+                self.after_cancel(self._filter_job)
+            except tk.TclError:
+                pass
+        self._last_filter_keyword = keyword
+        try:
+            self._filter_job = self.after(120, self._run_filter_refresh)
+        except tk.TclError:
+            self._filter_job = None
+
+    def _run_filter_refresh(self) -> None:
+        self._filter_job = None
+        self._render_version_rows()
+
+    def destroy(self) -> None:
+        for attr in ("_filter_job", "_pane_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        super().destroy()
 
     # ---------------------------------------------------------------- 二级页
 
@@ -1444,13 +1492,12 @@ class AccountsPage(Page):
     def refresh(self) -> None:
         from gelauncher.core.command import Account
 
-        for item in self.tree.get_children():
-            self.tree.delete(item)
         self._entries.clear()
         self._uuids.clear()
 
         config = self.app.config
         current = config.current_account()
+        rows: list[tuple[str, str, tuple[str, str]]] = []
         for entry in config.account_entries():
             key = f"{entry['kind']}|{entry['name']}"
             self._entries[key] = entry
@@ -1459,13 +1506,14 @@ class AccountsPage(Page):
                 raw_uuid = Account.offline(entry["name"]).resolved_uuid
             uuid_hex = (raw_uuid or "").replace("-", "")
             self._uuids[key] = uuid_hex
-            self.tree.insert(
-                "",
-                "end",
-                iid=key,
-                text=entry["name"],
-                values=(entry["detail"], uuid_hex),
+            rows.append(
+                (
+                    key,
+                    entry["name"],
+                    (entry["detail"], uuid_hex),
+                )
             )
+        self.tree.set_rows(rows)
         config_kind = "微软账号" if current["kind"] == "msa" else "离线账号"
         self.current_var.set(f"当前：{current['name']}（{config_kind}）")
         for key, entry in self._entries.items():
