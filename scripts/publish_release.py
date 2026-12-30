@@ -16,6 +16,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -339,61 +341,109 @@ def publish_to_github(
         env=env,
     )
     paths = [str(Path(file)) for file in files]
-    if view.returncode == 0:
-        subprocess.run(
-            [
-                gh,
-                "release",
-                "upload",
-                tag,
-                "--repo",
-                repo,
-                "--clobber",
-                *paths,
-            ],
-            check=True,
-            env=env,
-        )
-    else:
-        subprocess.run(
-            [
-                gh,
-                "release",
-                "create",
-                tag,
-                "--repo",
-                repo,
-                "--title",
-                title,
-                "--notes",
-                body,
-                *paths,
-            ],
-            check=True,
-            env=env,
-        )
+    # 通过临时文件传 --notes-file，避免 Windows 下经由 gh.cmd 传多行 --notes 时被 cmd.exe 换行截断而丢弃附件参数
+    tmp_notes: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".txt",
+            prefix="gelauncher-notes-",
+            delete=False,
+        ) as handle:
+            handle.write(body)
+            tmp_notes = Path(handle.name)
+        if view.returncode == 0:
+            subprocess.run(
+                [
+                    gh,
+                    "release",
+                    "upload",
+                    tag,
+                    "--repo",
+                    repo,
+                    "--clobber",
+                    *paths,
+                ],
+                check=True,
+                env=env,
+            )
+            subprocess.run(
+                [
+                    gh,
+                    "release",
+                    "edit",
+                    tag,
+                    "--repo",
+                    repo,
+                    "--title",
+                    title,
+                    "--notes-file",
+                    str(tmp_notes),
+                ],
+                check=True,
+                env=env,
+            )
+        else:
+            subprocess.run(
+                [
+                    gh,
+                    "release",
+                    "create",
+                    tag,
+                    "--repo",
+                    repo,
+                    "--title",
+                    title,
+                    "--notes-file",
+                    str(tmp_notes),
+                    *paths,
+                ],
+                check=True,
+                env=env,
+            )
+    finally:
+        if tmp_notes is not None:
+            try:
+                tmp_notes.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _verify_public_source(
+    source_name: str, fetch_fn, version: str, digest: str, *, retries: int = 1
+) -> bool:
+    last_error = ""
+    for attempt in range(max(1, retries)):
+        try:
+            info = fetch_fn()
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+            info = None
+        else:
+            if info is None:
+                last_error = f"{source_name} 未返回可用的正式版（可能缺少 exe 附件）"
+            elif updater.normalize_version(info.version) != version:
+                last_error = f"期望版本 {version}，实际 {info.version}"
+            elif (info.sha256 or "").lower() != digest.lower():
+                last_error = "SHA-256 与本地产物不一致"
+            else:
+                print(f"{source_name} 公开拉取校验通过：{info.version}  {info.sha256}")
+                return True
+        if attempt + 1 < retries:
+            time.sleep(3.0)
+    print(f"{source_name} 公开拉取校验失败：{last_error}", file=sys.stderr)
+    return False
 
 
 def _verify_cnb_public(version: str, digest: str) -> bool:
-    try:
-        info = updater.fetch_from_cnb()
-    except Exception as exc:  # noqa: BLE001
-        print(f"公开拉取校验失败：{exc}", file=sys.stderr)
-        return False
-    if info is None:
-        print("公开拉取校验失败：CNB 未返回可用的正式版", file=sys.stderr)
-        return False
-    if updater.normalize_version(info.version) != version:
-        print(
-            f"公开拉取校验失败：期望版本 {version}，实际 {info.version}",
-            file=sys.stderr,
-        )
-        return False
-    if (info.sha256 or "").lower() != digest.lower():
-        print("公开拉取校验失败：SHA-256 与本地产物不一致", file=sys.stderr)
-        return False
-    print(f"公开拉取校验通过：{info.version}  {info.sha256}")
-    return True
+    return _verify_public_source("CNB", updater.fetch_from_cnb, version, digest)
+
+
+def _verify_github_public(version: str, digest: str) -> bool:
+    return _verify_public_source(
+        "GitHub", updater.fetch_from_github, version, digest, retries=3
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -505,6 +555,9 @@ def main(argv: list[str] | None = None) -> int:
         print("GitHub 发布完成")
     if not args.skip_verify and "cnb" in targets:
         if not _verify_cnb_public(version, digest):
+            return 1
+    if not args.skip_verify and "github" in targets:
+        if not _verify_github_public(version, digest):
             return 1
     return 0
 

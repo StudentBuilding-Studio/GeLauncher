@@ -693,3 +693,79 @@ def test_push_to_cnb_uses_extra_header_and_redacts(tmp_path: Path, monkeypatch):
     assert token not in message
     assert expected not in message
     assert "***" in message
+
+
+def test_publish_to_github_uses_notes_file_for_multiline_body(tmp_path: Path, monkeypatch):
+    module = _load_publish_module()
+    exe = tmp_path / "GeLauncher-0.1.6.1.exe"
+    sums = tmp_path / "SHA256SUMS.txt"
+    exe.write_bytes(b"MZ")
+    sums.write_text("a" * 64 + "  GeLauncher-0.1.6.1.exe\n", encoding="utf-8")
+
+    body = "GeLauncher 0.1.6.1\n\n问题修复：\n- 第一条\n- 第二条\n"
+    recorded: list[tuple[list[str], str]] = []
+    notes_paths: list[Path] = []
+
+    monkeypatch.setattr(module, "_find_gh", lambda: r"C:\fake\gh.cmd")
+
+    def fake_run_create(cmd, **kwargs):
+        cmd_list = list(cmd)
+        if cmd_list[1:3] == ["release", "view"]:
+            return subprocess.CompletedProcess(cmd_list, 1, stdout="", stderr="not found")
+        notes_text = ""
+        if "--notes-file" in cmd_list:
+            nf = Path(cmd_list[cmd_list.index("--notes-file") + 1])
+            notes_paths.append(nf)
+            notes_text = nf.read_text(encoding="utf-8")
+        recorded.append((cmd_list, notes_text))
+        return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run_create)
+    module.publish_to_github(
+        "StudentBuilding-Studio/GeLauncher",
+        "v0.1.6.1",
+        "GeLauncher 0.1.6.1",
+        body,
+        [exe, sums],
+    )
+    assert len(recorded) == 1
+    cmd_list, notes_text = recorded[0]
+    assert cmd_list[1:4] == ["release", "create", "v0.1.6.1"]
+    assert "--notes" not in cmd_list
+    assert "--notes-file" in cmd_list
+    assert all("\n" not in arg and "\r" not in arg for arg in cmd_list)
+    assert str(exe) in cmd_list and str(sums) in cmd_list
+    assert notes_text == body
+    assert notes_paths and not notes_paths[-1].exists()
+
+    # 已存在 Release 时应同步 upload 附件并 edit --notes-file
+    recorded.clear()
+    notes_paths.clear()
+
+    def fake_run_existing(cmd, **kwargs):
+        cmd_list = list(cmd)
+        if cmd_list[1:3] == ["release", "view"]:
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="ok", stderr="")
+        notes_text = ""
+        if "--notes-file" in cmd_list:
+            nf = Path(cmd_list[cmd_list.index("--notes-file") + 1])
+            notes_paths.append(nf)
+            notes_text = nf.read_text(encoding="utf-8")
+        recorded.append((cmd_list, notes_text))
+        return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run_existing)
+    module.publish_to_github(
+        "StudentBuilding-Studio/GeLauncher",
+        "v0.1.6.1",
+        "GeLauncher 0.1.6.1",
+        body,
+        [exe, sums],
+    )
+    assert [cmd[1:3] for cmd, _ in recorded] == [
+        ["release", "upload"],
+        ["release", "edit"],
+    ]
+    assert "--notes" not in recorded[1][0]
+    assert recorded[1][1] == body
+    assert notes_paths and not notes_paths[-1].exists()

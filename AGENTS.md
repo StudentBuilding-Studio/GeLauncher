@@ -56,11 +56,18 @@ GeLauncher 追求**干净、克制、有桌面原生质感**的界面，**坚决
 ### 3.1 页面切换与防闪烁
 - 同容器内的页面/分页在初始化时全部预排在 `(row=0, column=0, sticky="nsew")`，切换只用 `tkraise()` 并包进 `app.transition(work)`（Win32 `WM_SETREDRAW`），严禁反复 `grid_remove()` / `grid()` 拆装 HWND。
 
-### 3.2 对话框 `Dialog`、模态与下拉菜单
+### 3.2 对话框 `Dialog`、模态、`_poll()` 与下拉菜单
 - 所有弹窗必须继承 `gelauncher/ui/widgets.py` 的 `Dialog`：
   - 必须保留 `_deactivate_windows_window_header_manipulation = True`（防止 `resizable(False, False)` 触发 CTk 延迟 `withdraw()` 导致模态锁死）。
   - 必须保留模块级 `_ACTIVE_DIALOGS` / `_DIALOG_OBSERVED_ROOTS` 常驻 `<Unmap>` / `<Map>` 监听，**严禁在顶层窗口上调用 `owner.unbind("<Map>", funcid)`**（CPython tkinter 的 `unbind` 会清空同一事件下的全部绑定）。
+  - **Windows 最小化离屏模态死锁红线**：Windows 最小化窗口坐标为 `(-32000, -32000)` 而 `winfo_width/height` 仍大于 `1`。弹窗定位（`Dialog.center_on_parent`、`DangerConfirmDialog._safe_geometry`）必须同时检测 `state() == "iconic"`、`not winfo_viewable()` 及负离屏坐标并把几何夹紧到屏幕可视区；主窗恢复时 `_restore_owner_dialogs()` 需先重居中再恢复 `grab_set`；`close_later()` 必须先标 `_closing = True` 并 `grab_release()` 再 `withdraw()`，防止过渡期复活或离屏抢占输入。
+  - **主线程 `_poll()` 防阻塞与游戏退出收尾红线**：`_poll()` 严禁在消息消费循环内同步进入 `wait_window()` 模态等待；必须先处理完 `stopped` 等状态恢复并在 `finally` 中保证重排（且设单帧消息上限），再通过 `after_idle` 异步弹出崩溃/失败提示。游戏进程退出后须短暂 `join` 日志泵并自动关闭日志 `sink` 与管道流；旧版 Alpha（`AlphaVanillaTweaker`）关窗硬编码 `System.exit(1)`，通过 `launch.is_expected_legacy_exit()` 结合运行时长与日志特征精准识别，不可粗暴吞掉非 0 退出码。
   - 下拉框统一用 `Combo` / `DropdownButton` / `DropdownPopup`，严禁再继承 `ctk.CTkComboBox`；`DropdownPopup._pick()` 必须经由 `after_idle` 异步派发回调，避免在 `<Button-1>` 回调栈内同步进入 `wait_window()`。
+
+### 3.2.1 长列表虚拟滚动与搜索防抖（`InstanceList`）
+- `gelauncher/ui/instance_list.py` 的 `InstanceList` 采用**视口虚拟滚动 + 列宽布局缓存 + 二分截断 + `O(1)` 索引**，只绘制当前可视区与缓冲区内的少量行。
+- 批量填充列表（如「安装原版」「安装加载器」、已安装实例、目录、账号列表）一律使用 `set_rows()`，严禁循环调用数百上千次 `insert()`；严禁在逐行绘制中遍历全表调 `font.measure()`（会造成 `O(N²)` 主线程卡死）。
+- 搜索过滤框统一使用 ~120ms 防抖且仅过滤内存缓存行，严禁在 `<KeyRelease>` 中每次按键同步重读磁盘 JSON / 扫描目录。
 
 ### 3.3 Win32 ctypes 与高 DPI 图标
 - 所有 Win32 / DWM / Shell32 ctypes 调用必须显式声明 64 位安全的 `argtypes` / `restype`（如 `wintypes.HWND`、`wintypes.HANDLE`、`ctypes.c_ssize_t`）。
@@ -93,8 +100,11 @@ GeLauncher 追求**干净、克制、有桌面原生质感**的界面，**坚决
   - **密钥与脚本安全约定**：
     - CNB 令牌统一存放于仓库外私有文件 `%USERPROFILE%\.gelauncher-secrets\cnb_token`（读取优先级：`--cnb-token-file` → `$env:CNB_TOKEN` / `$env:CNB_ACCESS_TOKEN` → 默认密钥文件）；**严禁把令牌放进仓库、Git URL 或 `.git/config`**。
     - 推送 CNB 分支与标签使用 `git -c http.extraHeader="Authorization: Basic ..."`，任何异常信息必须对令牌原文与 Base64 串做脱敏。
-    - 在 PowerShell 7（`pwsh`）下调用 `.cmd` 形态的 `gh` 包装脚本时，子进程需清空 `PSModulePath`，避免 Windows PowerShell 5.1 找不到 `Get-FileHash`。
+    - 在 PowerShell 7（`pwsh`）下调用 `.cmd` 形态的 `gh` 包装脚本时，子进程需清空 `PSModulePath`，避免 Windows PowerShell 5.1 找不到 `Get-FileHash`；**严禁向 `gh.cmd` 命令行直接传递含换行符的 `--notes`**（`cmd.exe` 会按换行截断参数导致正文不全且丢弃后续附件参数），必须写临时 UTF-8 文件走 `--notes-file`，且发布完成后 CNB 与 GitHub 双源均须执行公开拉取与 SHA-256 校验。
     - 仓库内包含中文字符的 `.ps1` 脚本**必须保存为 UTF-8 with BOM（`EF BB BF`）**，否则 Windows PowerShell 5.1 会按系统 ANSI 解析导致引号错位报错。
+- **Windows 工作区 `Low Mandatory Level` 与本地人工测试坑**：
+  - 本机工作区目录（`D:\git\GeLauncher`）带有沙盒继承的 `Mandatory Label\Low Mandatory Level:(I)(OI)(CI)(NW)`。在 Windows 上直接双击位于工作区内的 `dist\GeLauncher.exe`，系统会强制以低完整性（Low Integrity）进程运行，导致 Nuitka 解包写入 `%LOCALAPPDATA%\GeLauncher\<ver>` 被拒绝（`Error, failed to open ... for writing.`，退出码 `2`）。
+  - 本地人工测试打包产物时，应将 `dist\GeLauncher.exe` **复制**（不要同盘剪切/移动，避免沿用原 ACL）到工作区外的普通目录（如 `F:\GeLauncher\` 或桌面）运行。
 
 ---
 
@@ -122,4 +132,6 @@ GeLauncher 追求**干净、克制、有桌面原生质感**的界面，**坚决
    powershell -ExecutionPolicy Bypass -File scripts/publish.ps1 -Build -Target all -NotesFile <说明文件>
    ```
    （单独编译可直接跑 `powershell -ExecutionPolicy Bypass -File packaging/build_nuitka.ps1`。）
-3. **验证不能只看单测**：涉及 Nuitka 打包、窗口行为、网络协议（CNB/GitHub/BMCLAPI）与 PowerShell 脚本的改动，必须做真实环境/真实产物验证，发现异常直接定位根因，不得粉饰太平。
+3. **验证不能只看单测，排障必须证据先行**：
+   - 涉及 Nuitka 打包、窗口行为、网络协议（CNB/GitHub/BMCLAPI）与 PowerShell 脚本的改动，必须做真实环境/真实产物验证，发现异常直接定位根因，不得粉饰太平。
+   - **排障纪律**：遇到启动失败、卡死或权限拒绝时，**先查第一手事实证据**（`%APPDATA%\GeLauncher\logs\gelauncher.log`、实例日志、`icacls` 权限/完整性级别、真实进程列表与标准错误输出），定位后再验证；**严禁在未核清权限与日志前盲目猜测、反复重编探测产物浪费时间**。
