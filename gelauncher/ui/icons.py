@@ -400,3 +400,173 @@ def nav_ctk_image(
         light_color=light_color,
         dark_color=dark_color,
     )
+
+
+def _sdf_dialog_warning(u: float, v: float) -> float:
+    """圆角三角警示感叹号（居中于 [-1, 1] 归一化画布）。"""
+    ax, ay = 0.0, -0.44
+    bx, by = 0.48, 0.36
+    cx, cy = -0.48, 0.36
+    tri = min(
+        _dist_segment(u, v, ax, ay, bx, by),
+        _dist_segment(u, v, bx, by, cx, cy),
+        _dist_segment(u, v, cx, cy, ax, ay),
+    ) - 0.066
+    stem = _dist_segment(u, v, 0.0, -0.15, 0.0, 0.08) - 0.056
+    dot = math.hypot(u, v - 0.225) - 0.060
+    return min(tri, stem, dot)
+
+
+def _sdf_dialog_info(u: float, v: float) -> float:
+    """圆形信息图标 i（居中于 [-1, 1] 归一化画布）。"""
+    ring = abs(math.hypot(u, v) - 0.48) - 0.062
+    dot = math.hypot(u, v + 0.20) - 0.062
+    stem = _dist_segment(u, v, 0.0, -0.02, 0.0, 0.25) - 0.058
+    return min(ring, dot, stem)
+
+
+_DIALOG_BADGE_SDF = {
+    "warning": _sdf_dialog_warning,
+    "info": _sdf_dialog_info,
+}
+
+
+def dialog_badge_icon(
+    master: tk.Misc | None,
+    kind: str,
+    size_px: int,
+    *,
+    bg_hex: str,
+    fg_hex: str,
+) -> tk.PhotoImage:
+    """生成抗锯齿正圆徽标弹窗图标（柔和正圆底 + 矢量前景，Porter-Duff 合成）。"""
+    sdf = _DIALOG_BADGE_SDF.get(kind)
+    if sdf is None:
+        raise ValueError(f"未知弹窗图标类型：{kind!r}")
+    size = max(int(round(size_px)), 16)
+    rkey, root = _root_key(master)
+    key = (rkey, "dialog_badge", kind, size, bg_hex.lower(), fg_hex.lower())
+    cached = _CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    br, bg, bb = _parse_hex(bg_hex)
+    fr, fg, fb = _parse_hex(fg_hex)
+    half = size / 2.0
+    aa = 1.6 / size
+    rows: list[bytearray] = []
+    for y in range(size):
+        row = bytearray(size * 4)
+        v = (y + 0.5 - half) / half
+        for x in range(size):
+            u = (x + 0.5 - half) / half
+            d_bg = math.hypot(u, v) - 0.90
+            a_bg = max(0.0, min(1.0, (aa - d_bg) / (2.0 * aa)))
+            d_fg = sdf(u, v)
+            a_fg = max(0.0, min(1.0, (aa - d_fg) / (2.0 * aa)))
+            a_out = a_fg + a_bg * (1.0 - a_fg)
+            if a_out > 0.0:
+                inv = 1.0 - a_fg
+                rr = int(round((fr * a_fg + br * a_bg * inv) / a_out))
+                gg = int(round((fg * a_fg + bg * a_bg * inv) / a_out))
+                bb_out = int(round((fb * a_fg + bb * a_bg * inv) / a_out))
+                idx = x * 4
+                row[idx] = max(0, min(255, rr))
+                row[idx + 1] = max(0, min(255, gg))
+                row[idx + 2] = max(0, min(255, bb_out))
+                row[idx + 3] = int(round(a_out * 255))
+        rows.append(row)
+
+    img = tk.PhotoImage(master=root, data=_encode_rgba_png(size, size, rows))
+    _CACHE[key] = img
+    return img
+
+
+class DialogBadgeCTkImage(_CTkImageBase):
+    """弹窗矢量徽标 CTkImage 替代品：深浅色与高 DPI 自动缩放，零 PIL 依赖。"""
+
+    _checked_PIL_import = True
+
+    def __init__(
+        self,
+        master: tk.Misc | None,
+        kind: str,
+        *,
+        size: int = 40,
+        light_bg: str,
+        dark_bg: str,
+        light_fg: str,
+        dark_fg: str,
+    ) -> None:
+        if kind not in _DIALOG_BADGE_SDF:
+            raise ValueError(f"未知弹窗图标类型：{kind!r}")
+        self._master = master
+        self._kind = kind
+        self._size = (size, size)
+        self._light_bg = light_bg
+        self._dark_bg = dark_bg
+        self._light_fg = light_fg
+        self._dark_fg = dark_fg
+        self._configure_callback_list: list = []
+        self._scaled_cache: dict[tuple, tk.PhotoImage] = {}
+
+    def add_configure_callback(self, callback) -> None:
+        self._configure_callback_list.append(callback)
+
+    def remove_configure_callback(self, callback) -> None:
+        self._configure_callback_list.remove(callback)
+
+    def cget(self, attribute_name: str):
+        if attribute_name == "size":
+            return self._size
+        if attribute_name == "kind":
+            return self._kind
+        raise AttributeError(attribute_name)
+
+    def create_scaled_photo_image(
+        self, widget_scaling: float, appearance_mode: str
+    ) -> tk.PhotoImage:
+        pixels = max(int(round(self._size[0] * widget_scaling)), 16)
+        if appearance_mode == "light":
+            bg_hex, fg_hex = self._light_bg, self._light_fg
+        else:
+            bg_hex, fg_hex = self._dark_bg, self._dark_fg
+        key = (pixels, bg_hex.lower(), fg_hex.lower(), appearance_mode)
+        cached = self._scaled_cache.get(key)
+        if cached is None:
+            cached = dialog_badge_icon(
+                self._master,
+                self._kind,
+                pixels,
+                bg_hex=bg_hex,
+                fg_hex=fg_hex,
+            )
+            self._scaled_cache[key] = cached
+        return cached
+
+
+def dialog_badge_ctk_image(
+    master: tk.Misc | None,
+    kind: str,
+    *,
+    size: int = 40,
+) -> DialogBadgeCTkImage:
+    if kind == "warning":
+        return DialogBadgeCTkImage(
+            master,
+            "warning",
+            size=size,
+            light_bg="#fee2e2",
+            dark_bg="#3b1d22",
+            light_fg="#dc2626",
+            dark_fg="#f87171",
+        )
+    return DialogBadgeCTkImage(
+        master,
+        "info",
+        size=size,
+        light_bg="#dbeafe",
+        dark_bg="#1e2a3b",
+        light_fg="#2563eb",
+        dark_fg="#60a5fa",
+    )

@@ -143,3 +143,77 @@ def test_corrupt_config_is_backed_up(tmp_path):
     backups = list(tmp_path.glob("config.json.corrupt-*"))
     assert backups
     assert backups[0].read_text(encoding="utf-8") == "{not json"
+
+
+def test_download_settings_defaults_and_normalization():
+    config = Config()
+    assert config.download_threads == 16
+    assert config.download_split is True
+    config._normalize()
+    assert config.download_threads == 16
+    assert config.download_split is True
+
+    config.download_threads = 0
+    config._normalize()
+    assert config.download_threads == 1
+
+    config.download_threads = 999
+    config._normalize()
+    assert config.download_threads == 64
+
+    for bad in ("abc", None, True, False, [1]):
+        config.download_threads = bad
+        config._normalize()
+        assert config.download_threads == 16
+
+    config.download_split = False
+    config._normalize()
+    assert config.download_split is False
+
+
+def test_download_settings_save_and_load_roundtrip(tmp_path: Path):
+    path = tmp_path / "config.json"
+    config = Config(
+        game_dir=str(tmp_path / "mc"),
+        download_threads=32,
+        download_split=False,
+    )
+    config.save(path)
+
+    reloaded = Config.load(path)
+    assert reloaded.download_threads == 32
+    assert reloaded.download_split is False
+
+
+def test_legacy_config_without_download_fields_uses_defaults(tmp_path: Path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"username": "Old", "download_source": "mirror"}),
+        encoding="utf-8",
+    )
+    config = Config.load(path)
+    assert config.download_proxy == "auto"
+    assert config.download_threads == 16
+    assert config.download_split is True
+
+
+def test_download_proxy_defaults_and_invalid_fallback():
+    config = Config()
+    assert config.download_proxy == "auto"
+    for valid in ("auto", "direct", "system"):
+        config.download_proxy = valid
+        config._normalize()
+        assert config.download_proxy == valid
+    for bad in ("bogus", "", None, True, 1, ["direct"]):
+        config.download_proxy = bad
+        config._normalize()
+        assert config.download_proxy == "auto"
+
+
+def test_download_proxy_save_and_load_roundtrip(tmp_path: Path):
+    path = tmp_path / "config.json"
+    for mode in ("direct", "system", "auto"):
+        config = Config(game_dir=str(tmp_path / "mc"), download_proxy=mode)
+        config.save(path)
+        reloaded = Config.load(path)
+        assert reloaded.download_proxy == mode

@@ -13,10 +13,12 @@
 ### 启动与实例
 
 - 解析版本 JSON、合并 `inheritsFrom`、按规则过滤库、解压 natives、拼 `java` 命令
+- 启动游戏时自动将活跃的 HTTP/HTTPS 系统代理透传给游戏 JVM（不劫持原始 TCP 联机，本地代理未响应时自动降级直连），避免 `SerializationIsBad` 等需拉取远程配置的模组启动超时
 - **实例即文件夹**：`versions/<实例名>/`，游戏版本记在 JSON 的 `clientVersion` 里；实例名重复会阻止安装
 - 默认版本隔离：mods、saves、options.txt 都跟着实例目录走
-- 每个实例可单独设置：内存、Java、窗口尺寸、日志窗口、JVM 参数、进程优先级
+- 每个实例可单独设置：内存、Java、窗口尺寸、日志窗口（默认关闭，可按需开启）、JVM 参数、进程优先级
 - 实例设置支持「重置为默认」，回落到全局默认值
+- 「补全缺失文件」同时支持原版/加载器（含 `inheritsFrom`、缺失资源索引）与整合包缺失/未解析文件补齐
 
 ### 安装加载器
 
@@ -32,23 +34,31 @@
 ### 导入整合包
 
 - 支持 Modrinth `.mrpack`、CurseForge `manifest.json`、MCBBS、MultiMC/Prism、HMCL 导出包、带 `.minecraft` 结构的 zip
-- 自动识别游戏版本与加载器，装原版 → 装加载器 → 下载清单文件 → 解压 overrides
+- 自动识别游戏版本与加载器，装原版 → 装加载器 → 并发解析并下载清单文件 → 解压 overrides
+- 导入时持久化 `gelauncher-modpack.json` 的文件清单（含 CurseForge `projectId`/`fileId` 与哈希），中途网络波动导致部分文件缺失后可通过「补全缺失文件」自动续补
 - 整合包里的游戏版本默认只读展示；识别有误时可点「修改」手动更正
-- CurseForge 走 `mod.mcimirror.top` 代理解析（不需要 API key）；也可用 `GE_CURSE_API_KEY` 或 `curse_api_key` 配官方 API
+- CurseForge 走 `mod.mcimirror.top` 并发批量解析（不需要 API key）；也可用 `GE_CURSE_API_KEY` 或 `curse_api_key` 配官方 API
+
+### 下载与代理
+
+- **可调并发与连接复用**：设置页支持调整同时下载的文件数（默认 16，可选 4–64）；批量下载复用持久 Keep-Alive 连接并按大文件优先调度，下载中仅在日志窗口顶部状态栏实时显示当前进度与速率
+- **大文件分片加速**：4 MB 以上文件自动启用 HTTP `Range` 动态 2 MB 分块并行下载，尾部慢块自动发起对冲重试，不支持分片的源自动回退单连接；可在设置页一键开关
+- **三档下载代理**：支持「自动（国内镜像直连）」「强制直连」「全部跟随系统代理」，同时联动 `NO_PROXY` 与 Windows `ProxyOverride` 绕过列表，且仅作用于启动器下载、不影响游戏内代理透传
+- 切换代理或下载源时自动清空源健康度缓存，避免旧网络状态残留
 
 ### Java
 
-- 按版本要求的 `javaVersion` 自动挑选；老版本（要求 Java 8）不会误用 Java 17/25
-- **每次启动前自动扫描本机 Java**，包括启动器自己安装的运行时
-- 本机缺 Java 时会询问是否自动下载 Temurin JDK
+- 按版本与加载器区分推荐与硬约束：老版本（≤ 1.12.2 / `LaunchWrapper` / 旧版 Forge）严格约束 Java 8；1.13–1.16.5 纯原版默认推荐 Java 8，手动指定高版本 Java（如 Java 21）时温和提示并直接放行
+- **启动前优先查已缓存的本机 Java 列表**，仅当列表中没有兼容版本时才重新扫描；手动指定不兼容 Java 时若本机已有兼容版本，直接提示一键切换，不再重复引导下载
+- 本机确实缺兼容 Java 时才询问是否自动下载 Temurin JDK
 - 自动安装的 Java 放在启动器数据目录 `%APPDATA%\GeLauncher\java\`，不污染游戏目录
-- 支持系统代理（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`，以及 Windows 系统代理）
 
 ### 界面
 
-- CustomTkinter 界面：版本 / 账号 / 设置三个一级页面，左侧导航使用零 PIL 依赖的自绘抗锯齿矢量图标
+- CustomTkinter 界面：版本 / 账号 / 设置三个一级页面，主侧边栏及二级导航均采用纯单 `tk.Canvas` 自绘 `NavList`（零子控件、零 PIL 抗锯齿矢量图标），配合局部无擦除切页消除闪烁
 - 浅色 / 深色 / 跟随系统主题，四层语义表面色分层，无生硬分割线
 - 自绘标题栏：高清图标、可调字体、最小化 / 关闭，支持拖动
+- 确认弹窗采用零 PIL 自绘抗锯齿矢量徽标图标，删除实例提供 3 秒倒计时防误触
 - 实例详情分「实例设置 / 自动安装 / 浏览 / 管理」，右侧内容可滚动
 - 设置页与实例设置使用同一套行式布局，纯选项下拉只读
 
@@ -152,7 +162,7 @@ python -m gelauncher launch --version-id 1.21.8
 python -m pip install -r requirements.txt   # 运行时依赖（customtkinter）
 python -m pip install pytest                # 测试依赖
 # 运行隔离回归测试（务必设置 GELAUNCHER_CONFIG_DIR 避免触碰真实配置）
-GELAUNCHER_CONFIG_DIR=/tmp/ge-test python -m pytest --ignore=tests/test_ui.py -s   # 278 项测试
+GELAUNCHER_CONFIG_DIR=/tmp/ge-test python -m pytest --ignore=tests/test_ui.py -s   # 337 项测试
 ```
 
 代码结构：
@@ -177,9 +187,9 @@ gelauncher/
 │   ├── inherit.py           # inheritsFrom 合并
 │   ├── natives.py           # 解压 natives（zip-slip 防护）
 │   ├── command.py           # 占位符替换 / 离线 UUID
-│   ├── net.py               # 下载器：重试 / 多源 / sha1 / gzip 缓存 / 代理 / 大小上限
+│   ├── net.py               # 下载器：可调并发 / Range 分片对冲 / Keep-Alive / 三档代理 / 校验与缓存
 │   ├── process_priority.py  # Windows 进程优先级
-│   ├── repair.py            # 补全缺失文件
+│   ├── repair.py            # 补全缺失文件（原版/加载器/inheritsFrom/整合包）
 │   ├── microsoft.py         # 微软登录（设备代码流）
 │   ├── accounts.py          # 当前账号 → 启动用账号
 │   ├── logfmt.py            # log4j XML → 可读日志
@@ -194,8 +204,8 @@ gelauncher/
     ├── theme.py             # 主题与四层语义色
     ├── instance_list.py     # Canvas 自绘列表
     ├── scrollbar.py         # 轻量滚动条
-    ├── widgets.py           # Card/Combo/Dropdown/MemoryStatusBar/Dialog
-    ├── confirm.py           # 危险操作确认框
+    ├── widgets.py           # Card/Combo/Dropdown/NavList/SmoothScrollFrame/MemoryStatusBar/Dialog
+    ├── confirm.py           # 确认框（矢量徽标图标 + 危险操作倒计时）
     ├── single_instance.py   # 单实例锁（支持更新交接释放与重试）
     ├── log_window.py        # 独立日志窗口（游戏日志 / 全局启动器日志）
     ├── update_dialog.py     # 自动更新弹窗（进度与轻量 Markdown 渲染）
@@ -233,6 +243,7 @@ powershell -ExecutionPolicy Bypass -File scripts/publish.ps1 -Build -Target all
 - [x] M6 打包分发（Nuitka 单文件绿色版）
 - [x] M7 单实例、系统代理、下载上限、日志轮转、安全校验
 - [x] M8 加载器兼容检测、全局启动器日志、CNB / GitHub 双源自动更新（含 UAC）与自绘矢量图标
+- [x] M9 大文件分片并行与批量下载优化、整合包缺失文件补全、三档下载代理与游戏 JVM 代理透传、分级 Java 兼容检查与单 Canvas 无闪烁导航
 
 ## 免责声明
 

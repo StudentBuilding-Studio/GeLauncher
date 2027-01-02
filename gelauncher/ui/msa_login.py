@@ -66,7 +66,7 @@ class MicrosoftLoginDialog(Dialog):
             frame,
             "1. 打开下面的网址\n"
             "2. 输入代码\n"
-            "3. 用你的微软账号登录（Xbox 账号就是微软账号）\n\n"
+            "3. 用你的微软账号登录\n\n"
             "提示：如果登录失败或长时间无响应，请检查或关闭系统代理后重试。",
             muted=True,
             wraplength=410,

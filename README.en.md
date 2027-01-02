@@ -17,11 +17,17 @@ Design notes (Chinese): [简化启动器方案.md](简化启动器方案.md).
 
 - Parses version JSON, merges `inheritsFrom`, filters libraries by rules, extracts natives,
   and builds the `java` command line
+- Automatically forwards active HTTP/HTTPS system proxies to the Minecraft JVM (without hijacking
+  raw TCP multiplayer sockets, and falling back to direct connections if a loopback proxy is down),
+  preventing startup timeouts in mods like `SerializationIsBad` that fetch remote configs
 - **An instance is a folder**: `versions/<instance>/`, with the real game version stored in
   `clientVersion`; duplicate instance names are rejected
 - Version isolation by default: mods, saves, and options.txt live inside the instance folder
-- Per-instance settings: memory, Java, window size, log window, JVM arguments, process priority
+- Per-instance settings: memory, Java, window size, log window (off by default), JVM arguments,
+  process priority
 - Instance settings can be reset to global defaults
+- "Repair missing files" repairs both vanilla/loader files (including `inheritsFrom` and missing
+  asset indexes) and missing/unresolved modpack files
 
 ### Loader installation
 
@@ -42,27 +48,49 @@ Design notes (Chinese): [简化启动器方案.md](简化启动器方案.md).
 - Modrinth `.mrpack`, CurseForge `manifest.json`, MCBBS, MultiMC/Prism, HMCL exports, and plain
   `.minecraft`-style zips
 - Detects game version and loader automatically, then installs vanilla, installs the loader,
-  downloads manifest files, and extracts overrides
+  concurrently resolves and downloads manifest files, and extracts overrides
+- Persists structured file entries (`manifestFiles`, including CurseForge `projectId`/`fileId` and
+  hashes) in `gelauncher-modpack.json`, so partially failed imports can be resumed later via
+  "Repair missing files"
 - The detected game version is read-only by default; click "Edit" if detection is wrong
-- CurseForge resolves through `mod.mcimirror.top` by default (no API key). You can also configure
-  `GE_CURSE_API_KEY` or `curse_api_key` to use the official API
+- CurseForge resolves concurrently in batches through `mod.mcimirror.top` by default (no API key).
+  You can also configure `GE_CURSE_API_KEY` or `curse_api_key` to use the official API
+
+### Downloads & proxy
+
+- **Configurable concurrency & Keep-Alive**: adjust concurrent file downloads in Settings (default
+  16, range 4–64); bulk downloads reuse persistent worker connections and schedule larger files
+  first, while live speed and progress stay in the log window status bar without spamming log files
+- **Large-file split acceleration**: files ≥ 4 MB automatically download in parallel 2 MB HTTP
+  `Range` chunks with hedged retries on slow tail chunks, falling back seamlessly to single-stream
+  downloads if a server does not support `206` (toggleable in Settings)
+- **Three-mode download proxy**: Auto (direct for domestic mirrors `bangbang93.com`,
+  `mcimirror.top`, `cnb.cool`; system proxy for everything else), Direct (bypass proxy for all
+  launcher downloads), or System (follow system proxy for all hosts), honoring `NO_PROXY` and
+  Windows `ProxyOverride` independently from in-game JVM proxy forwarding
+- Automatically invalidates cached source health when proxy settings or proxy mode change
 
 ### Java
 
-- Picks Java according to the version's `javaVersion` requirement; old versions that require
-  Java 8 will not accidentally use Java 17/25
-- **Scans local Java before every launch**, including runtimes installed by the launcher itself
-- If no suitable Java is available, offers to download Temurin JDK automatically
+- Separates hard incompatibilities from soft recommendations: legacy versions (≤ 1.12.2 /
+  `LaunchWrapper` / legacy Forge) strictly require Java 8; pure vanilla 1.13–1.16.5 recommends
+  Java 8 in auto mode but allows manual selection of newer Java (such as Java 21) without blocking
+- **Cache-first Java checks before launch**: checks the startup-cached Java list first and rescans
+  local installations only when no compatible runtime is present; if a manually chosen Java is
+  incompatible but a compatible local runtime already exists, offers a one-click switch instead of
+  prompting to download Temurin JDK again
+- Offers to download Temurin JDK automatically only when no compatible runtime is found on disk
 - Downloaded Java lives in `%APPDATA%\GeLauncher\java\`, not inside the game directory
-- Supports system proxies (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`, plus the
-  Windows system proxy settings)
 
 ### UI
 
-- CustomTkinter with three pages: Versions / Accounts / Settings, with zero-PIL analytical SDF
-  vector sidebar icons
+- CustomTkinter with three pages: Versions / Accounts / Settings; main sidebar and sub-navigation
+  rails use a single-Canvas `NavList` (zero child HWNDs, zero-PIL analytical SDF vector icons) with
+  scoped, erase-free page transitions to eliminate selection-box and page-switch flicker
 - Light / Dark / Follow system themes layered with four semantic surface colors
 - Custom title bar with a high-DPI icon, adjustable fonts, minimize / close, and dragging
+- Confirmation dialogs use zero-PIL antialiased vector badge icons and a 3-second countdown guard
+  when deleting an instance
 - Instance details are split into Instance Settings / Auto Install / Browse / Manage, with a
   scrollable right-hand panel
 - Settings and instance settings share the same row layout; choice-only dropdowns are read-only
@@ -182,7 +210,7 @@ Maintenance rules and UI design guidelines (Chinese): [AGENTS.md](AGENTS.md).
 python -m pip install -r requirements.txt   # runtime dependency (customtkinter)
 python -m pip install pytest                # test dependency
 # Run isolated regression tests (always set GELAUNCHER_CONFIG_DIR to avoid touching real config)
-GELAUNCHER_CONFIG_DIR=/tmp/ge-test python -m pytest --ignore=tests/test_ui.py -s   # 278 tests
+GELAUNCHER_CONFIG_DIR=/tmp/ge-test python -m pytest --ignore=tests/test_ui.py -s   # 337 tests
 ```
 
 Code structure:
@@ -207,9 +235,9 @@ gelauncher/
 │   ├── inherit.py           # inheritsFrom merging
 │   ├── natives.py           # natives extraction (zip-slip protected)
 │   ├── command.py           # placeholders / offline UUID
-│   ├── net.py               # downloader: retries / mirrors / sha1 / gzip cache / proxy / limits
+│   ├── net.py               # downloader: concurrency / Range split hedging / Keep-Alive / proxy modes / cache
 │   ├── process_priority.py  # Windows process priority
-│   ├── repair.py            # repair missing files
+│   ├── repair.py            # repair missing files (vanilla / loader / inheritsFrom / modpack)
 │   ├── microsoft.py         # Microsoft device-code login
 │   ├── accounts.py          # selected account → launch account
 │   ├── logfmt.py            # log4j XML → readable log lines
@@ -224,8 +252,8 @@ gelauncher/
     ├── theme.py             # themes and four-layer semantic palette
     ├── instance_list.py     # canvas-drawn list
     ├── scrollbar.py         # lightweight scrollbar
-    ├── widgets.py           # Card/Combo/Dropdown/MemoryStatusBar/Dialog
-    ├── confirm.py           # danger confirmation dialog
+    ├── widgets.py           # Card/Combo/Dropdown/NavList/SmoothScrollFrame/MemoryStatusBar/Dialog
+    ├── confirm.py           # confirmation dialog (vector badge icons + danger countdown)
     ├── single_instance.py   # single-instance lock (with release & handoff retry)
     ├── log_window.py        # standalone log window (game log / launcher log)
     ├── update_dialog.py     # update prompt (progress & lightweight Markdown rendering)
@@ -265,6 +293,7 @@ powershell -ExecutionPolicy Bypass -File scripts/publish.ps1 -Build -Target all
 - [x] M6 packaging & distribution (Nuitka single-file portable)
 - [x] M7 single instance, system proxy, download limits, log rotation, security checks
 - [x] M8 loader compatibility checks, global launcher log, CNB / GitHub auto-update (with UAC), and custom SDF vector icons
+- [x] M9 Range-split parallel downloads & bulk Keep-Alive optimization, modpack repair, three-mode download proxy & JVM proxy forwarding, tiered Java compatibility checks, and flicker-free single-Canvas navigation
 
 ## Disclaimer
 

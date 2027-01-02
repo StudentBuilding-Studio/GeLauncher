@@ -26,12 +26,16 @@ class DangerConfirmDialog(Dialog):
         confirm_text: str = "删除",
         cancel_text: str = "取消",
         danger: bool = True,
+        countdown: int = 0,
     ) -> None:
         # wm transient 的 master 必须是 toplevel；传 Frame 进来会得到一个
         # "附着在 frame 上"的怪窗口（可能一直不显示），这里统一解析到顶层窗口
         master = parent.winfo_toplevel() if hasattr(parent, "winfo_toplevel") else parent
         super().__init__(master)
         self.result = False
+        self._confirm_text = confirm_text
+        self._remaining = max(0, int(countdown))
+        self._countdown_after = None
         self.title(title)
         self.transient(master)
         self.resizable(False, False)
@@ -46,16 +50,19 @@ class DangerConfirmDialog(Dialog):
         body.pack(fill="both", expand=True, padx=24, pady=(20, 12))
         body.columnconfigure(1, weight=1)
 
+        from gelauncher.ui import icons
+
+        self._badge_image = icons.dialog_badge_ctk_image(
+            self, "warning" if danger else "info", size=40
+        )
         ctk.CTkLabel(
             body,
-            text="?",
-            width=46,
-            height=46,
-            corner_radius=23,
-            fg_color="#2563eb",
-            text_color="#ffffff",
-            font=ctk.CTkFont(family="Microsoft YaHei UI", size=24, weight="bold"),
-        ).grid(row=0, column=0, sticky="n")
+            text="",
+            image=self._badge_image,
+            width=40,
+            height=40,
+            fg_color="transparent",
+        ).grid(row=0, column=0, sticky="n", pady=(2, 0))
         ctk.CTkLabel(
             body,
             text=message,
@@ -67,10 +74,27 @@ class DangerConfirmDialog(Dialog):
 
         buttons = ctk.CTkFrame(self, fg_color="transparent")
         buttons.pack(fill="x", padx=24, pady=(0, 20))
-        button(buttons, cancel_text, self._cancel, width=110).pack(side="right")
-        button(
-            buttons, confirm_text, self._confirm, width=110, danger=danger, accent=not danger
-        ).pack(side="right", padx=(0, 10))
+        cancel_width = max(110, len(cancel_text) * 12 + 28)
+        confirm_width = max(110, len(confirm_text) * 12 + 28)
+        button(buttons, cancel_text, self._cancel, width=cancel_width).pack(
+            side="right"
+        )
+        initial_confirm = (
+            f"{confirm_text}（{self._remaining}）"
+            if self._remaining > 0
+            else confirm_text
+        )
+        self._confirm_button = button(
+            buttons,
+            initial_confirm,
+            self._confirm,
+            width=confirm_width,
+            danger=danger,
+            accent=not danger,
+        )
+        if self._remaining > 0:
+            self._confirm_button.configure(state="disabled")
+        self._confirm_button.pack(side="right", padx=(0, 10))
 
         self.protocol("WM_DELETE_WINDOW", self._cancel)
         self.bind("<Escape>", lambda _e: self._cancel())
@@ -78,6 +102,8 @@ class DangerConfirmDialog(Dialog):
         # 不能依赖 after_idle，否则窗口可能一直不可见（表现为卡死、没有弹窗）
         self._fit_and_center(master)
         self._grab_after = self.after(120, self._grab)
+        if self._remaining > 0:
+            self._countdown_after = self.after(1000, self._tick_countdown)
 
     def _safe_geometry(self, parent: tk.Misc) -> tuple[int, int, int, int]:
         self.update_idletasks()
@@ -159,17 +185,45 @@ class DangerConfirmDialog(Dialog):
         except tk.TclError:
             pass
 
+    def _tick_countdown(self) -> None:
+        self._countdown_after = None
+        if getattr(self, "_closing", False):
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._remaining = max(0, self._remaining - 1)
+        try:
+            if self._remaining > 0:
+                self._confirm_button.configure(
+                    text=f"{self._confirm_text}（{self._remaining}）",
+                    state="disabled",
+                )
+                self._countdown_after = self.after(1000, self._tick_countdown)
+            else:
+                self._confirm_button.configure(
+                    text=self._confirm_text,
+                    state="normal",
+                )
+        except tk.TclError:
+            pass
+
     def destroy(self) -> None:
-        job = getattr(self, "_grab_after", None)
-        if job is not None:
-            self._grab_after = None
-            try:
-                self.after_cancel(job)
-            except Exception:  # noqa: BLE001
-                pass
+        for attr in ("_grab_after", "_countdown_after"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                setattr(self, attr, None)
+                try:
+                    self.after_cancel(job)
+                except Exception:  # noqa: BLE001
+                    pass
         super().destroy()
 
     def _confirm(self) -> None:
+        if self._remaining > 0:
+            return
         self.result = True
         close_later(self)
 
@@ -184,9 +238,14 @@ def ask_danger(
     title: str,
     message: str,
     confirm_text: str = "删除",
+    countdown: int = 0,
 ) -> bool:
     dialog = DangerConfirmDialog(
-        parent, title=title, message=message, confirm_text=confirm_text
+        parent,
+        title=title,
+        message=message,
+        confirm_text=confirm_text,
+        countdown=countdown,
     )
     try:
         parent.wait_window(dialog)

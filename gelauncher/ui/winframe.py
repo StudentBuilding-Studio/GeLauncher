@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sys
+import tkinter as tk
 
 
 def _hex_to_colorref(hex_color: str) -> int:
@@ -107,7 +108,7 @@ def sync_window_theme(
         pass
 
 
-def freeze_redraw(widget) -> int:
+def freeze_redraw(widget, *, child: bool = False) -> int:
     """用 Win32 WM_SETREDRAW=0 冻结窗口重绘，防止切页期间逐块刷黑框；返回 hwnd。"""
     if sys.platform != "win32":
         return 0
@@ -123,7 +124,19 @@ def freeze_redraw(widget) -> int:
             wintypes.LPARAM,
         ]
         user32.SendMessageW.restype = ctypes.c_ssize_t
-        hwnd = _main_hwnd(widget, user32, wintypes, ctypes)
+        hwnd = 0
+        if child and widget is not None:
+            try:
+                is_top = widget is widget.winfo_toplevel()
+            except Exception:  # noqa: BLE001
+                is_top = True
+            if not is_top:
+                try:
+                    hwnd = int(widget.winfo_id())
+                except Exception:  # noqa: BLE001
+                    hwnd = 0
+        if not hwnd:
+            hwnd = _main_hwnd(widget, user32, wintypes, ctypes)
         if not hwnd:
             return 0
         WM_SETREDRAW = 0x000B
@@ -133,7 +146,7 @@ def freeze_redraw(widget) -> int:
         return 0
 
 
-def unfreeze_redraw(hwnd: int) -> None:
+def unfreeze_redraw(hwnd: int, root=None) -> None:
     """恢复 WM_SETREDRAW=1 并用 RedrawWindow 一次性同步重绘全部子窗口。"""
     if sys.platform != "win32" or not hwnd:
         return
@@ -158,15 +171,20 @@ def unfreeze_redraw(hwnd: int) -> None:
         user32.RedrawWindow.restype = wintypes.BOOL
         WM_SETREDRAW = 0x000B
         user32.SendMessageW(wintypes.HWND(hwnd), WM_SETREDRAW, 1, 0)
-        # RDW_INVALIDATE (0x1) | RDW_ERASE (0x4) | RDW_ALLCHILDREN (0x80) | RDW_UPDATENOW (0x100)
+        # RDW_INVALIDATE (0x1) | RDW_NOERASE (0x2) | RDW_ALLCHILDREN (0x80) | RDW_UPDATENOW (0x100)
         user32.RedrawWindow(
             wintypes.HWND(hwnd),
             None,
             None,
-            0x0001 | 0x0004 | 0x0080 | 0x0100,
+            0x0001 | 0x0002 | 0x0080 | 0x0100,
         )
     except Exception:  # noqa: BLE001
         pass
+    if root is not None:
+        try:
+            root.update_idletasks()
+        except tk.TclError:
+            pass
 
 
 def hide_native_titlebar(root) -> None:

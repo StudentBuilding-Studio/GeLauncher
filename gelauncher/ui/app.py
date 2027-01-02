@@ -30,7 +30,7 @@ from gelauncher.config import (
     updates_dir,
 )
 from gelauncher.core.app_log import AppLogger
-from gelauncher.core import microsoft, updater
+from gelauncher.core import microsoft, net, updater
 from gelauncher.core.command import Account
 from gelauncher.core.install_loader import (  # noqa: F401  （install_forge 仍被旧代码引用）
     LOADER_ORDER,
@@ -63,6 +63,7 @@ class LauncherApp:
     def __init__(self, root: tk.Tk, config: Config) -> None:
         self.root = root
         self.config = config
+        net.set_proxy_mode(config.download_proxy)
         # 保证当前目录一定在"目录列表"里（第一次用 --game-dir 或配置里缺它时）
         self.config.add_game_dir(str(config.game_dir_path()))
         self.layout = GameLayout(config.game_dir_path())
@@ -74,6 +75,9 @@ class LauncherApp:
             f"启动 Ge 启动器 {__version__}：运行形态={_run_mode}，"
             f"程序路径={_exe_path or '源码'}，配置目录={config_dir()}，"
             f"游戏目录={self.layout.root}，下载源={config.download_source}，"
+            f"代理={config.download_proxy}，"
+            f"并发={config.download_threads}，"
+            f"分片={'开' if config.download_split else '关'}，"
             f"外观={config.appearance}"
         )
         self.loader_support = LoaderSupportCache()
@@ -174,7 +178,7 @@ class LauncherApp:
         sidebar.grid(row=1, column=0, sticky="ns")
         sidebar.grid_propagate(False)
         sidebar.columnconfigure(0, weight=1)
-        for index, (key, label) in enumerate(NAV_ITEMS, start=0):
+        for key, _label in NAV_ITEMS:
             normal_img = icons.nav_ctk_image(
                 self.root,
                 key,
@@ -190,23 +194,23 @@ class LauncherApp:
                 dark_color="#ffffff",
             )
             self._nav_icons[key] = (normal_img, active_img)
-            button = ctk.CTkButton(
-                sidebar,
-                text=label,
-                image=normal_img,
-                compound="left",
-                anchor="w",
-                height=36,
-                corner_radius=8,
-                font=ctk.CTkFont(family="Microsoft YaHei UI", size=13),
-                fg_color="transparent",
-                text_color=theme.TEXT,
-                hover_color=("#e2e8f0", "#2a2f37"),
-                command=lambda name=key: self.show_page(name),
-            )
-            button.grid(row=index, column=0, sticky="ew", padx=8, pady=2)
-            self.nav_buttons[key] = button
-        sidebar.rowconfigure(len(NAV_ITEMS), weight=1)
+        from gelauncher.ui.widgets import NavList
+
+        self._sidebar_nav = NavList(
+            sidebar,
+            NAV_ITEMS,
+            self.show_page,
+            bg_token=theme.SIDEBAR,
+            item_height=36,
+            item_gap=4,
+            pad_x=8,
+            pad_y=4,
+            radius=8,
+            icons=self._nav_icons,
+        )
+        self._sidebar_nav.grid(row=0, column=0, sticky="ew", pady=(0, 0))
+        self.nav_buttons = self._sidebar_nav.handles
+        sidebar.rowconfigure(1, weight=1)
         self.status_label = ctk.CTkLabel(
             sidebar,
             textvariable=self.status_var,
@@ -217,7 +221,7 @@ class LauncherApp:
             font=ctk.CTkFont(family="Microsoft YaHei UI", size=12),
         )
         self.status_label.grid(
-            row=len(NAV_ITEMS) + 1, column=0, sticky="ew", padx=10, pady=(0, 10)
+            row=2, column=0, sticky="ew", padx=10, pady=(0, 10)
         )
         self.content = ctk.CTkFrame(self.root, corner_radius=0, fg_color=theme.BG)
 
@@ -556,6 +560,10 @@ class LauncherApp:
         if versions_page is not None and getattr(versions_page, "current", None):
             versions_page._start_loader_support_check(force_refresh=False)
 
+    def on_download_proxy_changed(self) -> None:
+        net.set_proxy_mode(self.config.download_proxy)
+        self.log_app(f"下载代理已切换：{self.config.download_proxy}", scope="net")
+
     def _restore_geometry(self) -> None:
         """默认窗口大小按屏幕逻辑分辨率算；CTk 的 geometry/minsize 会自动乘缩放。"""
         from gelauncher.ui import theme
@@ -595,7 +603,7 @@ class LauncherApp:
 
     # ---------------------------------------------------------------- 导航
 
-    def transition(self, work, *, text: str = "") -> None:
+    def transition(self, work, *, text: str = "", target=None) -> None:
         """用 Win32 WM_SETREDRAW 冻结窗口重绘，完成布局与数据刷新后一次性同步刷新，消除逐块黑框闪烁。"""
         from gelauncher.ui.winframe import freeze_redraw, unfreeze_redraw
 
@@ -612,13 +620,16 @@ class LauncherApp:
             self._needs_reveal_refresh = True
             return
 
-        hwnd = freeze_redraw(self.root)
+        if target is not None:
+            hwnd = freeze_redraw(target, child=True)
+        else:
+            hwnd = freeze_redraw(self.root)
         try:
             work()
             self._flush_page_lists(self.pages.get(self.current_page))
             self.root.update_idletasks()
         finally:
-            unfreeze_redraw(hwnd)
+            unfreeze_redraw(hwnd, root=self.root)
 
     @staticmethod
     def _flush_page_lists(page) -> None:
@@ -672,31 +683,16 @@ class LauncherApp:
     def show_page(self, name: str, *, animate: bool = True) -> None:
         if name not in self.pages:
             return
-        from gelauncher.ui import theme
+        self._sidebar_nav.set_active(name)
 
         def _apply() -> None:
             target = self.pages[name]
             target.on_show()
             target.tkraise()
-            for key, button in self.nav_buttons.items():
-                active = key == name
-                if type(button).__name__ == "CTkButton":
-                    images = self._nav_icons.get(key)
-                    button.configure(
-                        fg_color=theme.ACCENT if active else "transparent",
-                        text_color="#ffffff" if active else theme.TEXT,
-                        image=(
-                            images[1 if active else 0]
-                            if images is not None
-                            else button.cget("image")
-                        ),
-                    )
-                else:
-                    button.state(["pressed"] if active else ["!pressed"])
             self.current_page = name
 
         if animate and self.current_page and self.current_page != name:
-            self.transition(_apply, text="切换页面…")
+            self.transition(_apply, text="切换页面…", target=self.content)
         else:
             _apply()
 
@@ -915,48 +911,15 @@ class LauncherApp:
 
     # ---------------------------------------------------------------- Java 自动安装
 
-    def ensure_java(self, version_id: str) -> bool:
-        """检查版本要求的 Java；缺了就提示自动下载。返回 False 表示先别启动。"""
-        self._selected_java = None
-        from gelauncher.core.java import (
-            choose_java,
-            java_major_compatible,
-            probe_java,
+    def _find_compatible_java(self, required: int):
+        """先查启动时缓存列表，缺兼容版本时才重扫一次本机 Java。"""
+        from gelauncher.core.java import choose_java
+
+        runtime, satisfied = choose_java(
+            required, self.java_choices(), preferred=self.config.java_path
         )
-        from gelauncher.core.models import VersionJsonError
-
-        try:
-            version = self.layout.load_json(version_id)
-        except VersionJsonError:
-            return True
-        required = version.required_java_version()
-        if not required:
-            return True
-
-        settings = self.config.instance(version_id, root=self.layout.root)
-        manual = str(settings.get("java_path") or "").strip()
-        if manual:
-            runtime = probe_java(manual)
-            if runtime is not None and java_major_compatible(required, runtime.major):
-                self._selected_java = Path(manual)
-                return True
-            if runtime is None:
-                reason = f"手动指定的 Java 跑不起来：{manual}"
-            elif required <= 8 and runtime.major != 8:
-                reason = (
-                    f"手动指定的 Java {runtime.major} 太新，这个版本需要 Java 8"
-                )
-            else:
-                reason = f"手动指定的 Java {runtime.major} 低于要求的 Java {required}"
-            if not messagebox.askyesno(
-                "Java 不符合要求",
-                f"{reason}。\n\n是否自动下载安装 Temurin JDK {required}？（约 190MB）",
-            ):
-                return True
-            return self._start_java_install(required)
-
-        # 每次启动前自动检测一次（缓存探测，很快），
-        # 避免"装了 Java 但从没点过检测"导致误报缺 Java
+        if satisfied and runtime is not None and runtime.path.is_file():
+            return runtime
         self.set_status("正在检测本机 Java…")
         try:
             self.root.update_idletasks()
@@ -966,33 +929,139 @@ class LauncherApp:
         runtime, satisfied = choose_java(
             required, self.java_choices(), preferred=self.config.java_path
         )
-        if satisfied and runtime is not None and not java_major_compatible(
-            required, runtime.major
-        ):
-            satisfied = False
-        if satisfied:
+        if satisfied and runtime is not None and runtime.path.is_file():
+            return runtime
+        return None
+
+    def _ensure_java_for_launch(self, version_id: str) -> bool:
+        """检查版本要求的 Java；缺了就提示自动下载。返回 False 表示先别启动。"""
+        self._selected_java = None
+        from gelauncher.core.inherit import InheritError, resolve
+        from gelauncher.core.java import (
+            evaluate_java_compatibility,
+            probe_java,
+            probe_java_cached,
+        )
+        from gelauncher.core.models import VersionJsonError
+        from gelauncher.ui.confirm import ask_confirm
+
+        try:
+            try:
+                version = resolve(self.layout, version_id)
+            except InheritError:
+                version = self.layout.load_json(version_id)
+        except VersionJsonError:
+            return True
+        required = version.required_java_version()
+        if not required:
+            return True
+
+        settings = self.config.instance(version_id, root=self.layout.root)
+        manual = str(settings.get("java_path") or "").strip()
+        if manual:
+            runtime = probe_java_cached(manual) or probe_java(manual)
             if runtime is not None:
-                self._selected_java = runtime.path
+                compat = evaluate_java_compatibility(version, runtime.major)
+                if compat in ("ok", "soft_warn"):
+                    self._selected_java = Path(manual)
+                    return True
+                if required <= 8:
+                    reason = (
+                        f"手动指定的 Java {runtime.major} 与该版本不兼容（需要 Java 8）"
+                    )
+                else:
+                    reason = (
+                        f"手动指定的 Java {runtime.major} 低于要求的 Java {required}"
+                    )
+                fallback = self._find_compatible_java(required)
+                if fallback is not None:
+                    if ask_confirm(
+                        self.root,
+                        title="Java 版本不兼容",
+                        message=(
+                            f"{reason}。\n\n本机已检测到可用的 Java {fallback.major}：\n"
+                            f"{fallback.path}\n\n是否改用本机 Java {fallback.major} 启动？"
+                        ),
+                        confirm_text=f"改用 Java {fallback.major}",
+                        cancel_text=f"仍用 Java {runtime.major}",
+                    ):
+                        self._selected_java = fallback.path
+                    else:
+                        self._selected_java = Path(manual)
+                    return True
+                if ask_confirm(
+                    self.root,
+                    title="Java 版本不兼容",
+                    message=(
+                        f"{reason}，且本机未检测到 Java {required}。\n\n"
+                        f"是否自动下载安装 Temurin JDK {required}？（约 190 MB）"
+                    ),
+                    confirm_text=f"下载 Java {required}",
+                    cancel_text=f"仍用 Java {runtime.major}",
+                ):
+                    return self._start_java_install(required)
+                self._selected_java = Path(manual)
+                return True
+
+            # 手动路径跑不起来
+            fallback = self._find_compatible_java(required)
+            if fallback is not None:
+                if ask_confirm(
+                    self.root,
+                    title="Java 版本不兼容",
+                    message=(
+                        f"手动指定的 Java 无法运行：{manual}\n\n"
+                        f"本机已检测到可用的 Java {fallback.major}：\n"
+                        f"{fallback.path}\n\n是否改用本机 Java {fallback.major} 启动？"
+                    ),
+                    confirm_text=f"改用 Java {fallback.major}",
+                    cancel_text="取消",
+                ):
+                    self._selected_java = fallback.path
+                    return True
+                return False
+            if ask_confirm(
+                self.root,
+                title="Java 版本不兼容",
+                message=(
+                    f"手动指定的 Java 无法运行：{manual}\n\n"
+                    f"本机未检测到可用的 Java {required}。\n\n"
+                    f"是否自动下载安装 Temurin JDK {required}？（约 190 MB）"
+                ),
+                confirm_text=f"下载 Java {required}",
+                cancel_text="取消",
+            ):
+                return self._start_java_install(required)
+            return False
+
+        # 自动选择：缓存优先，缺时才重扫
+        found = self._find_compatible_java(required)
+        if found is not None:
+            self._selected_java = found.path
             return True
-        found = []
+        detected = []
         for item in self.java_choices():
-            probed = probe_java(item)
+            probed = probe_java_cached(item)
             if probed is not None:
-                found.append(f"Java {probed.major}")
-        have = "、".join(sorted(set(found))) or "无"
-        if required <= 8:
+                detected.append(f"Java {probed.major}")
+        have = "、".join(sorted(set(detected))) or "无"
+        if required <= 8 and not version.allows_newer_java_soft():
             have = f"{have}（这个版本需要 Java 8，更高版本不兼容）"
-        if not messagebox.askyesno(
-            "缺少 Java",
-            f"「{version_id}」需要 Java {required}，本机检测到：{have}。\n\n"
-            f"是否自动下载安装 Temurin JDK {required}？（约 190MB）",
+        if ask_confirm(
+            self.root,
+            title="缺少 Java",
+            message=(
+                f"「{version_id}」需要 Java {required}，本机检测到：{have}。\n\n"
+                f"是否自动下载安装 Temurin JDK {required}？（约 190 MB）"
+            ),
+            confirm_text=f"下载 Java {required}",
+            cancel_text="仍尝试启动",
         ):
-            messagebox.showwarning(
-                "没有合适的 Java",
-                f"继续启动可能会失败。可以稍后在设置里手动指定 Java {required}。",
-            )
-            return True
-        return self._start_java_install(required)
+            return self._start_java_install(required)
+        return True
+
+    def ensure_java(self, version_id: str) -> bool:
+        return self._ensure_java_for_launch(version_id)
 
     def _start_java_install(self, required: int) -> bool:
         """下载 Java（带取消按钮），装完提示用户重新启动。返回 False（先别启动游戏）。"""
@@ -1068,7 +1137,7 @@ class LauncherApp:
         self.log_app(f"开始启动实例：{version_id}", scope="launch")
 
         settings = self.config.instance(version_id, root=self.layout.root)
-        window = self.open_log_window(version_id) if settings.get("show_log_window", True) else None
+        window = self.open_log_window(version_id) if settings.get("show_log_window", False) else None
         if window is not None:
             window.start_session(f"启动 {version_id}")
             window.set_status("准备启动…")
@@ -1262,7 +1331,12 @@ class LauncherApp:
         """按设置里的「下载源」造下载器（auto / official / mirror）。"""
         from gelauncher.core.net import Fetcher, sources_for
 
-        return Fetcher(sources=sources_for(self.config.download_source))
+        return Fetcher(
+            sources=sources_for(self.config.download_source),
+            threads=self.config.download_threads,
+            split_download=self.config.download_split,
+            proxy_mode=self.config.download_proxy,
+        )
 
     def make_meta_fetcher(self) -> Fetcher:
         """元数据走配置目录下的共享磁盘缓存，短超时、少重试。"""
@@ -1273,6 +1347,7 @@ class LauncherApp:
             cache_dir=meta_cache_dir(),
             timeout=8.0,
             retries=1,
+            proxy_mode=self.config.download_proxy,
         )
 
     def import_modpack(self, archive, info, instance: str, game_version: str) -> str | None:
@@ -1303,8 +1378,10 @@ class LauncherApp:
         before_versions = set(self.layout.installed_versions())
 
         def progress(stage: str, message: str) -> None:
-            if stage == "java" and message.startswith("下载 Java"):
-                # 进度只更新标题栏状态，避免每 1% 刷一行日志
+            if stage == "files_status" or (
+                stage == "java" and message.startswith("下载 Java")
+            ):
+                # 实时进度只更新日志窗口顶部状态栏，不写入日志正文和日志文件
                 self.messages.put(("log_status", instance, message))
                 return
             self.messages.put(("log", instance, f"[{stage}] {message}"))
@@ -1335,6 +1412,7 @@ class LauncherApp:
                 )
                 for note in info.notes:
                     self.messages.put(("log", instance, f"[LAUNCHER] {note}"))
+                self.messages.put(("log_status", instance, "导入完成"))
                 self.messages.put(("status", f"{instance} 导入完成"))
                 self.messages.put(("refresh", report.instance))
                 self.messages.put(("open_version", report.instance))
@@ -1400,8 +1478,10 @@ class LauncherApp:
         before_versions = set(self.layout.installed_versions())
 
         def progress(stage: str, message: str) -> None:
-            if stage == "java" and message.startswith("下载 Java"):
-                # 进度只更新标题栏状态，避免每 1% 刷一行日志
+            if stage == "files_status" or (
+                stage == "java" and message.startswith("下载 Java")
+            ):
+                # 实时进度只更新日志窗口顶部状态栏，不写入日志正文和日志文件
                 self.messages.put(("log_status", instance, message))
                 return
             self.messages.put(("log", instance, f"[{stage}] {message}"))
@@ -1503,6 +1583,7 @@ class LauncherApp:
                 "包括存档、模组、资源包、截图…（真的很久！）"
             ),
             confirm_text="删除",
+            countdown=3,
         ):
             return
         try:
@@ -1612,6 +1693,8 @@ class LauncherApp:
 
     def repair_instance(self, instance: str) -> None:
         """补全实例缺的文件（黑屏/缺贴图/没声音基本都是这个原因）。"""
+        import os
+
         from gelauncher.core.repair import RepairError, repair_instance
 
         window = self.open_log_window(instance)
@@ -1620,32 +1703,102 @@ class LauncherApp:
         window.set_status("检查缺什么…")
         fetcher = self.make_fetcher()
 
-        def progress(stage: str, message: str) -> None:
-            if stage == "java" and message.startswith("下载 Java"):
-                # 进度只更新标题栏状态，避免每 1% 刷一行日志
-                self.messages.put(("log_status", instance, message))
-                return
-            self.messages.put(("log", instance, f"[{stage}] {message}"))
+        stage_names = {"repair": "补全文件", "modpack": "补全整合包"}
+
+        def progress(stage: str, done: int, total: int, label: str) -> None:
+            stage_text = stage_names.get(stage, stage)
+            if total > 0:
+                self.messages.put(
+                    ("log_status", instance, f"{stage_text} {done}/{total}")
+                )
+                self.messages.put(
+                    ("log", instance, f"[{stage}] ({done}/{total}) {label}")
+                )
+            else:
+                self.messages.put(("log_status", instance, stage_text))
+                self.messages.put(("log", instance, f"[{stage}] {label}"))
 
         def work() -> None:
             try:
                 report = repair_instance(
-                    self.layout, instance, fetcher=fetcher, progress=progress
+                    self.layout,
+                    instance,
+                    fetcher=fetcher,
+                    progress=progress,
+                    curse_api_key=self.config.curse_api_key
+                    or os.environ.get("GE_CURSE_API_KEY", ""),
                 )
-                self.messages.put(
-                    (
-                        "log",
-                        instance,
-                        f"[LAUNCHER] 补全完成：下载 {report.downloads.downloaded} 个，"
-                        f"已存在 {report.downloads.skipped} 个",
+                for note in report.notes[:20]:
+                    self.messages.put(("log", instance, f"[LAUNCHER] {note}"))
+                    self.log_app(
+                        f"{instance} 补全提示：{note}", level="WARN", scope="repair"
                     )
-                )
-                self.messages.put(("status", f"{instance} 文件已补全"))
+                for label, reason in report.downloads.failures[:20]:
+                    self.messages.put(
+                        ("log", instance, f"[ERROR] 补全失败 {label}：{reason}")
+                    )
+                    self.log_app(
+                        f"{instance} 补全失败 {label}：{reason}",
+                        level="WARN",
+                        scope="repair",
+                    )
+                if len(report.downloads.failures) > 20:
+                    self.messages.put(
+                        (
+                            "log",
+                            instance,
+                            f"[ERROR] … 另有 {len(report.downloads.failures) - 20} 个失败项未展开",
+                        )
+                    )
+                for item in report.unresolved[:20]:
+                    self.messages.put(("log", instance, f"[WARN] 未解析：{item}"))
+                    self.log_app(
+                        f"{instance} 未解析：{item}", level="WARN", scope="repair"
+                    )
+                if len(report.unresolved) > 20:
+                    self.messages.put(
+                        (
+                            "log",
+                            instance,
+                            f"[WARN] … 另有 {len(report.unresolved) - 20} 个未解析项未展开",
+                        )
+                    )
+                if report.ok:
+                    summary = (
+                        f"[LAUNCHER] 补全完成：下载 {report.downloads.downloaded} 个，"
+                        f"已存在 {report.downloads.skipped} 个"
+                    )
+                    self.messages.put(("log", instance, summary))
+                    self.log_app(
+                        f"{instance} 补全完成：下载 {report.downloads.downloaded} 个，"
+                        f"已存在 {report.downloads.skipped} 个",
+                        scope="repair",
+                    )
+                    self.messages.put(("status", f"{instance} 文件已补全"))
+                else:
+                    parts: list[str] = []
+                    if report.downloads.failures:
+                        parts.append(f"{len(report.downloads.failures)} 个下载失败")
+                    if report.unresolved:
+                        parts.append(f"{len(report.unresolved)} 个未解析")
+                    detail = "，".join(parts)
+                    self.messages.put(
+                        ("log", instance, f"[LAUNCHER] 补全未完成：{detail}")
+                    )
+                    self.messages.put(
+                        ("status", f"{instance} 补全未完成：{detail}")
+                    )
             except RepairError as exc:
                 self.messages.put(("log", instance, f"[LAUNCHER] {exc}"))
+                self.log_app(
+                    f"{instance} 补全失败：{exc}", level="ERROR", scope="repair"
+                )
                 self.messages.put(("status", str(exc)))
             except Exception as exc:  # noqa: BLE001
                 self.messages.put(("log", instance, f"[ERROR] 补全失败：{exc}"))
+                self.log_app(
+                    f"{instance} 补全失败：{exc}", level="ERROR", scope="repair"
+                )
                 self.messages.put(("error", f"补全失败：{exc}"))
             finally:
                 self.messages.put(("idle", None))

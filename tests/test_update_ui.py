@@ -329,6 +329,9 @@ def test_sidebar_nav_uses_vector_icons_and_updates_active(app):
         ("accounts", "账号"),
         ("settings", "设置"),
     )
+    sidebar_nav = app._sidebar_nav
+    assert sidebar_nav.winfo_children() == []
+    assert sidebar_nav.active_key == app.current_page == "versions"
     for key, label in ui_app.NAV_ITEMS:
         button = app.nav_buttons[key]
         assert str(button.cget("text")) == label
@@ -342,6 +345,8 @@ def test_sidebar_nav_uses_vector_icons_and_updates_active(app):
 
     app.show_page("accounts", animate=False)
     app.root.update_idletasks()
+    assert sidebar_nav.active_key == "accounts"
+    assert sidebar_nav.winfo_children() == []
     assert app.nav_buttons["accounts"].cget("image") is app._nav_icons["accounts"][1]
     for key in ("versions", "settings"):
         assert app.nav_buttons[key].cget("image") is app._nav_icons[key][0]

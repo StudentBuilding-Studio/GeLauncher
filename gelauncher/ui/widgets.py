@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 import tkinter as tk
 import tkinter.font as tkfont
 from types import SimpleNamespace
+from typing import Callable, Sequence
 
 import customtkinter as ctk
 
@@ -399,9 +401,327 @@ class SmoothScrollFrame(tk.Frame):
 
     def scroll_to_top(self) -> None:
         try:
+            top = self._canvas.yview()[0]
+            if top <= 0.0:
+                return
             self._canvas.yview_moveto(0.0)
         except tk.TclError:
             pass
+
+
+# --------------------------------------------------------------------------- #
+# 单 Canvas 自绘垂直导航（零子 HWND，杜绝切换时按钮文字/图标周围闪现矩形框）
+# --------------------------------------------------------------------------- #
+
+
+def _rounded_rect_points(
+    x1: float, y1: float, x2: float, y2: float, radius: float, segments: int = 8
+) -> list[float]:
+    """生成平滑圆角矩形的多边形顶点（按四点顺时针展开）。"""
+    r = min(radius, (x2 - x1) / 2.0, (y2 - y1) / 2.0)
+    if r <= 0.0:
+        return [x1, y1, x2, y1, x2, y2, x1, y2]
+    corners = (
+        (x1 + r, y1 + r, 180.0, 270.0),
+        (x2 - r, y1 + r, 270.0, 360.0),
+        (x2 - r, y2 - r, 0.0, 90.0),
+        (x1 + r, y2 - r, 90.0, 180.0),
+    )
+    points: list[float] = []
+    for cx, cy, start, end in corners:
+        for index in range(segments + 1):
+            angle = math.radians(start + (end - start) * index / segments)
+            points.extend((cx + math.cos(angle) * r, cy + math.sin(angle) * r))
+    return points
+
+
+class _NavItemHandle:
+    """兼容旧 CTkButton 的只读句柄，供 app.nav_buttons[key] 的既有代码/测试使用。"""
+
+    def __init__(self, nav: "NavList", key: str) -> None:
+        self._nav = nav
+        self._key = key
+
+    def cget(self, option: str):
+        if option == "text":
+            return self._nav._labels.get(self._key, "")
+        if option == "compound":
+            return "left"
+        if option == "anchor":
+            return "w"
+        if option == "image":
+            pair = self._nav._icons.get(self._key)
+            if pair is None:
+                return None
+            return pair[1] if self._nav.active_key == self._key else pair[0]
+        raise tk.TclError(f'unknown option "{option}"')
+
+    def invoke(self) -> None:
+        self._nav._handle_select(self._key)
+
+
+class NavList(tk.Canvas):
+    """单 tk.Canvas 自绘垂直导航组件（零子 HWND）。"""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        items: Sequence[tuple[str, str]],
+        on_select: Callable[[str], None],
+        *,
+        bg_token: tuple[str, str] = theme.SIDEBAR,
+        item_height: int = 36,
+        item_gap: int = 4,
+        pad_x: int = 8,
+        pad_y: int = 2,
+        radius: int = 8,
+        icons: dict[str, tuple] | None = None,
+        font_size: int = 13,
+    ) -> None:
+        self._items = [(str(key), str(label)) for key, label in items]
+        self._labels = {key: label for key, label in self._items}
+        self._on_select = on_select
+        self._bg_token = bg_token
+        self._item_height = int(item_height)
+        self._item_gap = int(item_gap)
+        self._pad_x = int(pad_x)
+        self._pad_y = int(pad_y)
+        self._radius = int(radius)
+        self._icons: dict[str, tuple] = dict(icons or {})
+        self._font_size = int(font_size)
+        self._active_key = ""
+        self._hover_key: str | None = None
+        self._pressed_key: str | None = None
+        self._photo_refs: dict[tuple[str, str], tk.PhotoImage] = {}
+        self._destroyed = False
+
+        bg = theme.color(bg_token)
+        super().__init__(
+            master,
+            bg=bg,
+            highlightthickness=0,
+            bd=0,
+            width=1,
+            height=1,
+        )
+        self.configure(height=self._scaled_total_height())
+        theme.tag_surface(self, bg_token)
+        self.handles: dict[str, _NavItemHandle] = {
+            key: _NavItemHandle(self, key) for key, _label in self._items
+        }
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Destroy>", self._on_destroy)
+        theme.on_change(self._on_theme)
+        self._draw()
+
+    # ---------------------------------------------------------------- 属性 / 公开接口
+
+    @property
+    def active_key(self) -> str:
+        return self._active_key
+
+    def set_active(self, key: str) -> None:
+        if key == self._active_key:
+            return
+        self._active_key = key
+        self._draw()
+
+    # ---------------------------------------------------------------- 缩放 / 尺寸
+
+    def _scale(self) -> float:
+        try:
+            scale = float(ctk.ScalingTracker.get_widget_scaling(self))
+            if scale > 0.0:
+                return scale
+        except Exception:  # noqa: BLE001
+            pass
+        return 1.0
+
+    def _scaled_total_height(self) -> int:
+        logical = (
+            len(self._items) * (self._item_height + self._item_gap) + self._pad_y * 2
+        )
+        return max(int(round(logical * self._scale())), 1)
+
+    # ---------------------------------------------------------------- 绘制
+
+    def _mode(self) -> str:
+        return "dark" if theme.dark() else "light"
+
+    def _icon_photo(
+        self, key: str, scale: float, mode: str, active: bool
+    ) -> tk.PhotoImage | None:
+        pair = self._icons.get(key)
+        if not pair:
+            return None
+        vector = pair[1] if active else pair[0]
+        try:
+            photo = vector.create_scaled_photo_image(scale, mode)
+        except Exception:  # noqa: BLE001
+            return None
+        self._photo_refs[(key, "active" if active else "normal")] = photo
+        return photo
+
+    def _draw(self) -> None:
+        if self._destroyed:
+            return
+        try:
+            self.delete("all")
+        except tk.TclError:
+            return
+        self._photo_refs.clear()
+        try:
+            width = self.winfo_width()
+        except tk.TclError:
+            return
+        if width <= 1:
+            try:
+                width = int(float(self.cget("width")))
+            except (tk.TclError, ValueError):
+                width = 1
+        scale = self._scale()
+        pad_x = self._pad_x * scale
+        pad_y = self._pad_y * scale
+        item_h = self._item_height * scale
+        gap = self._item_gap * scale
+        radius = self._radius * scale
+        right = width - pad_x
+        if right <= pad_x:
+            return
+        mode = self._mode()
+        accent = theme.color(theme.ACCENT)
+        hover_fill = theme.color(("#e2e8f0", "#2a2f37"))
+        text_color = theme.color(theme.TEXT)
+        font = (
+            "Microsoft YaHei UI",
+            -max(1, int(round(self._font_size * scale))),
+        )
+
+        for index, (key, label) in enumerate(self._items):
+            top = pad_y + index * (item_h + gap)
+            bottom = top + item_h
+            is_active = key == self._active_key
+            is_hover = (not is_active) and key == self._hover_key
+            if is_active or is_hover:
+                points = _rounded_rect_points(
+                    pad_x, top, right, bottom, radius
+                )
+                self.create_polygon(
+                    points,
+                    fill=accent if is_active else hover_fill,
+                    outline="",
+                )
+            cy = top + item_h / 2.0
+            photo = self._icon_photo(key, scale, mode, is_active)
+            if photo is not None:
+                icon_left = pad_x + 12.0 * scale
+                self.create_image(
+                    icon_left + 9.0 * scale,
+                    cy,
+                    image=photo,
+                    anchor="center",
+                )
+                text_x = icon_left + (18.0 + 8.0) * scale
+            else:
+                text_x = pad_x + 12.0 * scale
+            self.create_text(
+                text_x,
+                cy,
+                text=label,
+                anchor="w",
+                fill="#ffffff" if is_active else text_color,
+                font=font,
+            )
+
+    # ---------------------------------------------------------------- 事件
+
+    def _key_at(self, x: int, y: int) -> str | None:
+        try:
+            width = self.winfo_width()
+        except tk.TclError:
+            return None
+        scale = self._scale()
+        pad_x = self._pad_x * scale
+        if x < pad_x or x > width - pad_x:
+            return None
+        pad_y = self._pad_y * scale
+        item_h = self._item_height * scale
+        gap = self._item_gap * scale
+        for index, (key, _label) in enumerate(self._items):
+            top = pad_y + index * (item_h + gap)
+            if top <= y <= top + item_h:
+                return key
+        return None
+
+    def _on_configure(self, _event=None) -> None:
+        try:
+            target_h = self._scaled_total_height()
+            if int(float(self.cget("height"))) != target_h:
+                self.configure(height=target_h)
+        except (tk.TclError, ValueError):
+            pass
+        self._draw()
+
+    def _on_motion(self, event) -> None:
+        key = self._key_at(event.x, event.y)
+        if key == self._hover_key:
+            return
+        self._hover_key = key
+        try:
+            self.configure(cursor="hand2" if key is not None else "")
+        except tk.TclError:
+            pass
+        self._draw()
+
+    def _on_leave(self, _event=None) -> None:
+        if self._hover_key is None:
+            return
+        self._hover_key = None
+        try:
+            self.configure(cursor="")
+        except tk.TclError:
+            pass
+        self._draw()
+
+    def _on_press(self, event) -> None:
+        self._pressed_key = self._key_at(event.x, event.y)
+
+    def _on_release(self, event) -> None:
+        pressed = self._pressed_key
+        self._pressed_key = None
+        if pressed is None:
+            return
+        key = self._key_at(event.x, event.y)
+        if key == pressed:
+            self._handle_select(key)
+
+    def _handle_select(self, key: str) -> None:
+        if self._destroyed:
+            return
+        self._on_select(key)
+
+    # ---------------------------------------------------------------- 主题 / 销毁
+
+    def _on_theme(self) -> None:
+        if self._destroyed:
+            return
+        try:
+            self.configure(bg=theme.color(self._bg_token))
+        except tk.TclError:
+            return
+        self._draw()
+
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        if self._destroyed:
+            return
+        self._destroyed = True
+        theme.off_change(self._on_theme)
 
 
 # --------------------------------------------------------------------------- #

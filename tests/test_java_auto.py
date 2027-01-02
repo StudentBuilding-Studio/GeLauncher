@@ -143,3 +143,226 @@ def test_install_java_checks_sha256(tmp_path, monkeypatch):
     else:  # pragma: no cover
         raise AssertionError("校验失败时应当报错")
     assert not (tmp_path / "java" / "temurin-17.zip").exists()
+
+
+def _version(version_id: str, *, main_class="net.minecraft.client.main.Main", **kwargs):
+    from gelauncher.core.models import Library, VersionJson
+
+    kwargs.setdefault("java_version", None)
+    return VersionJson(
+        id=version_id,
+        main_class=main_class,
+        libraries=tuple(kwargs.pop("libraries", ())),
+        **kwargs,
+    )
+
+
+def test_allows_newer_java_soft_and_evaluate():
+    from gelauncher.core.java import evaluate_java_compatibility
+    from gelauncher.core.models import Library
+
+    vanilla_1165 = _version("1.16.5", java_version=8)
+    assert vanilla_1165.allows_newer_java_soft()
+    assert evaluate_java_compatibility(vanilla_1165, 21) == "soft_warn"
+    assert evaluate_java_compatibility(vanilla_1165, 8) == "ok"
+
+    forge_1165 = _version(
+        "1.16.5-forge",
+        java_version=8,
+        libraries=[Library(name="net.minecraftforge:forge:1.16.5-36.2.39")],
+    )
+    assert not forge_1165.allows_newer_java_soft()
+    assert evaluate_java_compatibility(forge_1165, 21) == "incompatible"
+
+    fabric_1165 = _version(
+        "1.16.5-fabric",
+        main_class="net.fabricmc.loader.impl.launch.knot.KnotClient",
+        java_version=8,
+        libraries=[Library(name="net.fabricmc:fabric-loader:0.15.11")],
+    )
+    assert not fabric_1165.allows_newer_java_soft()
+    assert evaluate_java_compatibility(fabric_1165, 21) == "incompatible"
+
+    legacy_1122 = _version(
+        "1.12.2",
+        java_version=None,
+        minecraft_arguments="--username ${auth_player_name}",
+    )
+    assert legacy_1122.required_java_version() == 8
+    assert not legacy_1122.allows_newer_java_soft()
+    assert evaluate_java_compatibility(legacy_1122, 21) == "incompatible"
+
+    launchwrapper = _version(
+        "1.16.5-lw",
+        main_class="net.minecraft.launchwrapper.Launch",
+        java_version=8,
+    )
+    assert not launchwrapper.allows_newer_java_soft()
+    assert evaluate_java_compatibility(launchwrapper, 21) == "incompatible"
+
+    v1204 = _version("1.20.4", java_version=17)
+    assert evaluate_java_compatibility(v1204, 21) == "ok"
+    v1214 = _version("1.21.4", java_version=21)
+    assert evaluate_java_compatibility(v1214, 17) == "incompatible"
+
+
+class _FakeRoot:
+    def __init__(self) -> None:
+        self.updates = 0
+
+    def update_idletasks(self) -> None:
+        self.updates += 1
+
+
+class _FakeConfig:
+    def __init__(self, manual: str = "", java_path: str = "") -> None:
+        self.manual = manual
+        self.java_path = java_path
+
+    def instance(self, version_id: str, root=None):
+        return {"java_path": self.manual}
+
+
+class _FakeLayout:
+    def __init__(self, versions: dict, root: Path) -> None:
+        self.versions = versions
+        self.root = root
+
+    def load_json(self, version_id: str):
+        return self.versions[version_id]
+
+
+def _fake_app(versions, tmp_path, choices, *, manual="", after_scan=None):
+    from gelauncher.ui.app import LauncherApp
+
+    class FakeApp:
+        _find_compatible_java = LauncherApp._find_compatible_java
+        _ensure_java_for_launch = LauncherApp._ensure_java_for_launch
+
+        def __init__(self):
+            self.layout = _FakeLayout(versions, tmp_path)
+            self.config = _FakeConfig(manual=manual)
+            self.root = _FakeRoot()
+            self._selected_java = None
+            self._choices = list(choices)
+            self._after_scan = list(after_scan if after_scan is not None else choices)
+            self.scan_calls = 0
+            self.install_calls = []
+            self.statuses = []
+
+        def java_choices(self):
+            return list(self._choices)
+
+        def set_status(self, text):
+            self.statuses.append(text)
+
+        def scan_installed_javas(self):
+            self.scan_calls += 1
+            self._choices = list(self._after_scan)
+            return []
+
+        def _start_java_install(self, required):
+            self.install_calls.append(required)
+            return False
+
+    return FakeApp()
+
+
+def test_find_compatible_java_uses_cache_without_rescan(tmp_path, monkeypatch):
+    java8 = tmp_path / "jdk8" / "java.exe"
+    java8.parent.mkdir(parents=True)
+    java8.write_text("fake")
+    runtime8 = _runtime(str(java8), "1.8.0_432")
+    monkeypatch.setattr(java, "probe_java_cached", lambda p: runtime8 if str(p) == str(java8) else None)
+
+    app = _fake_app({}, tmp_path, [str(java8)], after_scan=[str(java8)])
+    found = app._find_compatible_java(8)
+    assert found is not None and found.major == 8
+    assert app.scan_calls == 0
+
+
+def test_find_compatible_java_rescans_once_when_cache_misses(tmp_path, monkeypatch):
+    java21 = tmp_path / "jdk21" / "java.exe"
+    java8 = tmp_path / "jdk8" / "java.exe"
+    for path in (java21, java8):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fake")
+    table = {str(java21): _runtime(str(java21), "21.0.1"), str(java8): _runtime(str(java8), "1.8.0_432")}
+    monkeypatch.setattr(java, "probe_java_cached", lambda p: table.get(str(p)))
+
+    app = _fake_app({}, tmp_path, [str(java21)], after_scan=[str(java21), str(java8)])
+    found = app._find_compatible_java(8)
+    assert found is not None and found.major == 8
+    assert app.scan_calls == 1
+
+
+def test_ensure_java_1165_manual_java21_passes_without_scan_or_dialog(tmp_path, monkeypatch):
+    manual = tmp_path / "jdk21" / "java.exe"
+    manual.parent.mkdir(parents=True)
+    manual.write_text("fake")
+    runtime21 = _runtime(str(manual), "21.0.1")
+    monkeypatch.setattr(java, "probe_java_cached", lambda p: runtime21 if str(p) == str(manual) else None)
+    monkeypatch.setattr(java, "probe_java", lambda p: runtime21 if str(p) == str(manual) else None)
+
+    import gelauncher.ui.confirm as confirm
+
+    def fail_confirm(*args, **kwargs):
+        raise AssertionError("1.16.5 原版 + Java 21 不应弹窗")
+
+    monkeypatch.setattr(confirm, "ask_confirm", fail_confirm)
+    version = _version("1.16.5", java_version=8)
+    app = _fake_app({"1.16.5": version}, tmp_path, [str(manual)], manual=str(manual))
+    assert app._ensure_java_for_launch("1.16.5") is True
+    assert app._selected_java == manual
+    assert app.scan_calls == 0
+    assert app.install_calls == []
+
+
+def test_ensure_java_1122_manual_java21_offers_local_java8(tmp_path, monkeypatch):
+    manual = tmp_path / "jdk21" / "java.exe"
+    java8 = tmp_path / "jdk8" / "java.exe"
+    for path in (manual, java8):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fake")
+    table = {
+        str(manual): _runtime(str(manual), "21.0.1"),
+        str(java8): _runtime(str(java8), "1.8.0_432"),
+    }
+    monkeypatch.setattr(java, "probe_java_cached", lambda p: table.get(str(p)))
+    monkeypatch.setattr(java, "probe_java", lambda p: table.get(str(p)))
+
+    import gelauncher.ui.confirm as confirm
+
+    calls = []
+
+    def fake_confirm(parent, *, title, message, confirm_text="确定", cancel_text="取消"):
+        calls.append(
+            {
+                "title": title,
+                "message": message,
+                "confirm_text": confirm_text,
+                "cancel_text": cancel_text,
+            }
+        )
+        return True
+
+    monkeypatch.setattr(confirm, "ask_confirm", fake_confirm)
+    version = _version(
+        "1.12.2",
+        java_version=None,
+        minecraft_arguments="--username ${auth_player_name}",
+    )
+    app = _fake_app(
+        {"1.12.2": version},
+        tmp_path,
+        [str(manual), str(java8)],
+        manual=str(manual),
+    )
+    assert app._ensure_java_for_launch("1.12.2") is True
+    assert len(calls) == 1
+    assert calls[0]["confirm_text"] == "改用 Java 8"
+    assert calls[0]["cancel_text"] == "仍用 Java 21"
+    assert "下载" not in calls[0]["confirm_text"]
+    assert app._selected_java == java8
+    assert app.install_calls == []
+    assert app.scan_calls == 0

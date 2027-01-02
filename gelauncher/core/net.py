@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import fnmatch
 import gzip
 import hashlib
 import http.client
@@ -36,6 +37,16 @@ MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024
 
 CHUNK = 64 * 1024
 
+DEFAULT_DOWNLOAD_THREADS = 16
+MIN_DOWNLOAD_THREADS = 1
+MAX_DOWNLOAD_THREADS = 64
+SPLIT_THRESHOLD_BYTES = 4 * 1024 * 1024
+SPLIT_MIN_PART_BYTES = 1 * 1024 * 1024
+MAX_SPLIT_PARTS = 8
+SPLIT_CHUNK_BYTES = 2 * 1024 * 1024
+#: 尾部慢块对冲重试延迟（秒）
+SPLIT_HEDGE_DELAY = 4.0
+
 
 from .cancel import Cancelled
 
@@ -46,6 +57,14 @@ class DownloadError(RuntimeError):
 
 class _Cancelled(Exception):
     """并行赛跑里被别的源抢先了，主动放弃。"""
+
+
+class _SplitUnsupported(Exception):
+    """服务器或调度不支持分片下载，回退单连接。"""
+
+
+class _SplitAborted(Exception):
+    """其它分片失败后本分片主动退出。"""
 
 
 @dataclass(frozen=True)
@@ -100,6 +119,45 @@ SOURCE_MODE_LABELS = {
     "official": "仅官方（Mojang）",
     "mirror": "仅镜像（BMCLAPI）",
 }
+
+PROXY_MODES = ("auto", "direct", "system")
+DEFAULT_PROXY_MODE = "auto"
+DOMESTIC_DIRECT_SUFFIXES = ("bangbang93.com", "mcimirror.top", "cnb.cool")
+
+_PROXY_MODE_LOCK = threading.Lock()
+_PROXY_MODE: str = DEFAULT_PROXY_MODE
+
+
+def get_proxy_mode() -> str:
+    with _PROXY_MODE_LOCK:
+        return _PROXY_MODE
+
+
+def set_proxy_mode(mode: str) -> None:
+    global _PROXY_MODE
+    normalized = mode.strip().lower() if isinstance(mode, str) else ""
+    if normalized not in PROXY_MODES:
+        normalized = DEFAULT_PROXY_MODE
+    with _PROXY_MODE_LOCK:
+        changed = normalized != _PROXY_MODE
+        _PROXY_MODE = normalized
+    if changed:
+        with _HEALTH_LOCK:
+            _HEALTH.clear()
+        with _DEAD_LOCK:
+            _DEAD.clear()
+    _sync_proxy_cache()
+
+
+def _is_domestic_host(host: str) -> bool:
+    host = (host or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    for suffix in DOMESTIC_DIRECT_SUFFIXES:
+        suffix = suffix.lower().rstrip(".")
+        if host == suffix or host.endswith("." + suffix):
+            return True
+    return False
 
 
 def sources_for(mode: str) -> tuple[Source, ...]:
@@ -212,10 +270,16 @@ _CONN_LOCAL = threading.local()
 class _KeepAliveResponse:
     """把 http.client 的响应包一层，让调用方可以照旧 ``with _open(...) as r``。"""
 
-    def __init__(self, connection: http.client.HTTPConnection, response: http.client.HTTPResponse):
+    def __init__(
+        self,
+        connection: http.client.HTTPConnection,
+        response: http.client.HTTPResponse,
+        final_url: str = "",
+    ):
         self._connection = connection
         self._response = response
         self.status = response.status
+        self.url = final_url
         self.headers = response.headers
 
     def read(self, amount: int | None = None):
@@ -293,17 +357,40 @@ def _parse_proxy(value: str) -> tuple[str, int, str] | None:
 
 
 def _no_proxy(host: str) -> bool:
-    host = (host or "").lower()
+    host = (host or "").strip().lower().rstrip(".")
     if host in ("localhost", "127.0.0.1", "::1"):
         return True
-    raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
-    for item in raw.split(","):
-        item = item.strip().lower().lstrip(".")
+    tokens: list[str] = []
+    for key in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(key, "")
+        if raw:
+            tokens.extend(raw.split(","))
+    if not _env_proxy_configured():
+        override = _windows_proxy_override()
+        if override:
+            tokens.extend(override.split(";"))
+    for token in tokens:
+        item = token.strip().lower()
         if not item:
             continue
         if item == "*":
             return True
-        if host == item or host.endswith("." + item):
+        if item == "<local>":
+            if "." not in host and ":" not in host:
+                return True
+            continue
+        if "*" in item or "?" in item:
+            if fnmatch.fnmatchcase(host, item):
+                return True
+            if item.startswith("*."):
+                bare = item[2:]
+                if host == bare or host.endswith("." + bare):
+                    return True
+            continue
+        domain = item.lstrip(".")
+        if not domain:
+            continue
+        if host == domain or host.endswith("." + domain):
             return True
     return False
 
@@ -351,15 +438,145 @@ def _proxy_settings() -> dict[str, tuple[str, int, str]]:
     return result
 
 
-def _proxy_for(scheme: str, host: str) -> tuple[str, int, str] | None:
-    if sys.platform != "win32" and not (
-        os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or os.environ.get("ALL_PROXY")
-    ):
+def _proxy_for(
+    scheme: str, host: str, *, mode: str | None = None
+) -> tuple[str, int, str] | None:
+    active = mode if mode in PROXY_MODES else get_proxy_mode()
+    if active == "direct":
+        return None
+    if sys.platform != "win32" and not _env_proxy_configured():
         return None
     if _no_proxy(host):
         return None
+    if active == "auto" and _is_domestic_host(host):
+        return None
     settings = _proxy_settings()
     return settings.get(scheme) or settings.get("all")
+
+
+def _proxy_fingerprint() -> tuple[str, bool, tuple[tuple[str, str, int], ...]]:
+    """当前代理配置的不可变指纹（不含用户名/密码等凭证）。"""
+    settings = _proxy_settings()
+    return (
+        get_proxy_mode(),
+        _env_proxy_configured(),
+        tuple(
+            sorted(
+                (scheme, host, port)
+                for scheme, (host, port, _auth) in settings.items()
+            )
+        )
+    )
+
+
+def _windows_proxy_override() -> str:
+    if sys.platform != "win32":
+        return ""
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            return str(winreg.QueryValueEx(key, "ProxyOverride")[0])
+    except OSError:
+        return ""
+
+
+def _env_proxy_configured() -> bool:
+    for key in (
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        if _parse_proxy(os.environ.get(key, "")):
+            return True
+    return False
+
+
+def _proxy_bypass_entries() -> list[str]:
+    """生成 JVM ``http.nonProxyHosts`` 用的绕过列表（保序去重）。"""
+    if _env_proxy_configured():
+        raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+        tokens = raw.split(",")
+    else:
+        tokens = _windows_proxy_override().split(";")
+    result: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: str) -> None:
+        key = value.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        result.append(value)
+
+    for token in tokens:
+        item = token.strip()
+        if not item or item.lower() == "<local>":
+            continue
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in item):
+            continue
+        if item.startswith("."):
+            item = "*" + item
+        add(item)
+    for required in ("localhost", "127.*", "[::1]"):
+        add(required)
+    return result
+
+
+def jvm_proxy_arguments(
+    *, check_loopback: bool = True, timeout: float = 0.25
+) -> tuple[list[str], list[str]]:
+    """把当前生效的 HTTP(S) 代理转成 JVM 参数，返回 ``(args, warnings)``。"""
+    settings = _proxy_settings()
+    args: list[str] = []
+    warnings: list[str] = []
+    dead_checked: dict[tuple[str, int], bool] = {}
+    warned_dead: set[tuple[str, int]] = set()
+    loopback = {"127.0.0.1", "localhost", "::1"}
+    for scheme, label in (("http", "HTTP"), ("https", "HTTPS")):
+        proxy = settings.get(scheme) or settings.get("all")
+        if proxy is None:
+            continue
+        host, port, auth = proxy
+        if auth:
+            warnings.append(f"{label} 代理配置了认证，已跳过 JVM 代理参数")
+            continue
+        if check_loopback and host.lower() in loopback:
+            key = (host.lower(), port)
+            ok = dead_checked.get(key)
+            if ok is None:
+                ok = False
+                try:
+                    sock = socket.create_connection((host, port), timeout=timeout)
+                except OSError:
+                    ok = False
+                else:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    ok = True
+                dead_checked[key] = ok
+            if not ok:
+                if key not in warned_dead:
+                    warned_dead.add(key)
+                    warnings.append(f"本地代理 {host}:{port} 未响应，已改用直连")
+                continue
+        args.extend(
+            [
+                f"-D{scheme}.proxyHost={host}",
+                f"-D{scheme}.proxyPort={port}",
+            ]
+        )
+    if args:
+        args.append("-Dhttp.nonProxyHosts=" + "|".join(_proxy_bypass_entries()))
+    return args, warnings
 
 
 def _connection(
@@ -414,6 +631,7 @@ def open_request(
     timeout: float = 20.0,
     insecure: bool = False,
     accept_gzip: bool = False,
+    proxy_mode: str | None = None,
 ):
     """发一个 HTTP 请求，尽量复用已有连接（每个线程、每台主机一条）。
 
@@ -433,7 +651,7 @@ def open_request(
         scheme = parts.scheme.lower()
         host = parts.hostname or ""
         port = parts.port or (443 if scheme == "https" else 80)
-        proxy = _proxy_for(scheme, host)
+        proxy = _proxy_for(scheme, host, mode=proxy_mode)
         connection = _connection(scheme, host, port, timeout, insecure, proxy)
         path = parts.path or "/"
         if parts.query:
@@ -479,7 +697,7 @@ def open_request(
             except (http.client.HTTPException, OSError):
                 _drop_connection(connection)
             if not location:
-                return _KeepAliveResponse(connection, response)
+                return _KeepAliveResponse(connection, response, current)
             current = urllib.parse.urljoin(current, location)
             if response.status == 303 or (
                 response.status in (301, 302) and request_method not in ("GET", "HEAD")
@@ -500,20 +718,33 @@ def open_request(
                 current, response.status, response.reason, response.headers, io.BytesIO(error_body)
             )
 
-        return _KeepAliveResponse(connection, response)
+        return _KeepAliveResponse(connection, response, current)
 
     if connection is not None:
         _drop_connection(connection)
     raise DownloadError(f"重定向次数过多：{url}")
 
 
-def _open(url: str, timeout: float, insecure: bool, *, accept_gzip: bool = False):
+def _open(
+    url: str,
+    timeout: float,
+    insecure: bool,
+    *,
+    accept_gzip: bool = False,
+    proxy_mode: str | None = None,
+):
     """GET 一个 URL，尽量复用已有连接（每个线程、每台主机一条）。"""
     if accept_gzip:
         return open_request(
-            url, timeout=timeout, insecure=insecure, accept_gzip=True
+            url,
+            timeout=timeout,
+            insecure=insecure,
+            accept_gzip=True,
+            proxy_mode=proxy_mode,
         )
-    return open_request(url, timeout=timeout, insecure=insecure)
+    return open_request(
+        url, timeout=timeout, insecure=insecure, proxy_mode=proxy_mode
+    )
 
 
 def _is_cert_error(exc: BaseException) -> bool:
@@ -581,9 +812,29 @@ _DEAD_LOCK = threading.Lock()
 #: (source.name, host) → (错误信息, 时间戳)；进程级，跨 Fetcher 共享
 _DEAD: dict[tuple[str, str], tuple[str, float]] = {}
 DEAD_TTL = 180.0
+_PROXY_CACHE_LOCK = threading.Lock()
+_LAST_PROXY_FINGERPRINT: tuple[tuple[str, str, int], ...] | None = None
+
+
+def _sync_proxy_cache() -> None:
+    """代理配置变化时清空源健康度 / 死亡缓存，避免旧代理下的判断沿用。"""
+    global _LAST_PROXY_FINGERPRINT
+    fingerprint = _proxy_fingerprint()
+    with _PROXY_CACHE_LOCK:
+        if _LAST_PROXY_FINGERPRINT is None:
+            _LAST_PROXY_FINGERPRINT = fingerprint
+            return
+        if fingerprint == _LAST_PROXY_FINGERPRINT:
+            return
+        with _HEALTH_LOCK:
+            _HEALTH.clear()
+        with _DEAD_LOCK:
+            _DEAD.clear()
+        _LAST_PROXY_FINGERPRINT = fingerprint
 
 
 def _dead_get(key: tuple[str, str]) -> str | None:
+    _sync_proxy_cache()
     with _DEAD_LOCK:
         entry = _DEAD.get(key)
         if entry is None:
@@ -610,6 +861,7 @@ def _dead_all() -> dict[tuple[str, str], str]:
 
 
 def _health_get(key: tuple[str, str]) -> bool | None:
+    _sync_proxy_cache()
     with _HEALTH_LOCK:
         entry = _HEALTH.get(key)
         if entry is None:
@@ -663,13 +915,20 @@ class Fetcher:
     sources: Sequence[Source] = DEFAULT_SOURCES
     timeout: float = 30.0
     retries: int = 3
-    threads: int = 8
+    threads: int = DEFAULT_DOWNLOAD_THREADS
     progress: ProgressCallback | None = None
     probe_timeout: float = 5.0
     #: 小请求是否多源并行赛跑（关掉就退回顺序重试，测试里可能用得到）
     race: bool = True
     #: 元数据磁盘缓存目录（None 表示不缓存）
     cache_dir: Path | None = None
+    #: 大文件是否启用 HTTP Range 分片并行下载
+    split_download: bool = True
+    split_threshold: int = SPLIT_THRESHOLD_BYTES
+    #: 单文件最大分片数；0 表示按线程数自动计算
+    split_max_parts: int = 0
+    #: 下载代理模式（None 表示跟随全局 get_proxy_mode()）
+    proxy_mode: str | None = None
 
     _good_source: str | None = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -689,16 +948,24 @@ class Fetcher:
         parsed = urllib.parse.urlsplit(source.rewrite(url))
         host = parsed.hostname or ""
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        proxy = _proxy_for(parsed.scheme.lower(), host, mode=self.proxy_mode)
         ok = False
         sock = None
         try:
-            sock = socket.create_connection((host, port), timeout=self.probe_timeout)
-            if parsed.scheme == "https":
-                context = _ssl_context(insecure=True)
-                wrapped = context.wrap_socket(sock, server_hostname=host)
-                sock = None
-                wrapped.close()
-            ok = True
+            if proxy is not None:
+                _proxy_host, proxy_port, _auth = proxy
+                sock = socket.create_connection(
+                    (_proxy_host, proxy_port), timeout=self.probe_timeout
+                )
+                ok = True
+            else:
+                sock = socket.create_connection((host, port), timeout=self.probe_timeout)
+                if parsed.scheme == "https":
+                    context = _ssl_context(insecure=True)
+                    wrapped = context.wrap_socket(sock, server_hostname=host)
+                    sock = None
+                    wrapped.close()
+                ok = True
         except ssl.SSLError as exc:
             # 证书链坏了但主机是通的（实测 bmclapi 偶尔如此），仍算可达
             ok = _is_cert_error(exc) or isinstance(exc, ssl.SSLError)
@@ -719,6 +986,7 @@ class Fetcher:
         不在健康源之间按"谁最后成功"排序——并行赛跑时两个源都会成功，
         那样排序会随机抖动；真正慢/不通的源会因为失败被挪到后面。
         """
+        _sync_proxy_cache()
         host = self._host_of(url)
         scored: list[tuple[int, int, Source]] = []
         skipped: list[Source] = []
@@ -767,7 +1035,13 @@ class Fetcher:
         candidate = source.rewrite(url)
         for attempt in range(self.retries):
             try:
-                with _open(candidate, self.timeout, False, accept_gzip=True) as response:
+                with _open(
+                    candidate,
+                    self.timeout,
+                    False,
+                    accept_gzip=True,
+                    proxy_mode=self.proxy_mode,
+                ) as response:
                     data = response.read()
                     encoding = str(response.headers.get("Content-Encoding", "") or "").lower()
                     if "gzip" in encoding:
@@ -781,7 +1055,13 @@ class Fetcher:
                 self._note_failure(source, url, exc)
                 if _is_cert_error(exc) and source.allow_insecure_tls:
                     try:
-                        with _open(candidate, self.timeout, True, accept_gzip=True) as response:
+                        with _open(
+                            candidate,
+                            self.timeout,
+                            True,
+                            accept_gzip=True,
+                            proxy_mode=self.proxy_mode,
+                        ) as response:
                             data = response.read()
                             encoding = str(
                                 response.headers.get("Content-Encoding", "") or ""
@@ -923,6 +1203,10 @@ class Fetcher:
         self,
         job: DownloadJob,
         should_stop: Callable[[], bool] | None = None,
+        *,
+        _allow_race: bool = True,
+        _extra_budget: threading.Semaphore | None = None,
+        _max_split_parts: int | None = None,
     ) -> DownloadReport:
         report = DownloadReport()
         destination = Path(job.destination)
@@ -946,7 +1230,7 @@ class Fetcher:
                     continue
                 seen_urls.add(rewritten)
                 candidates.append((job_url, source))
-        if self.race and len(candidates) > 1:
+        if _allow_race and self.race and len(candidates) > 1:
             raced = self._download_racing(job, destination, candidates, should_stop)
             if raced is not None:
                 return raced
@@ -962,7 +1246,16 @@ class Fetcher:
                 if should_stop is not None and should_stop():
                     raise Cancelled("任务已取消")
                 try:
-                    written = self._stream_to(url, part, job, source, should_stop)
+                    written = self._stream_to(
+                        url,
+                        part,
+                        job,
+                        source,
+                        should_stop,
+                        allow_split=True,
+                        max_split_parts=_max_split_parts,
+                        extra_budget=_extra_budget,
+                    )
                     if not verify(part, job.sha1, job.size, job.sha512):
                         raise DownloadError(f"校验失败（sha1 不匹配）：{job.describe()}")
                     os.replace(part, destination)
@@ -970,6 +1263,9 @@ class Fetcher:
                     report.bytes_written = written
                     self._note_success(source, job_url)
                     return report
+                except Cancelled:
+                    part.unlink(missing_ok=True)
+                    raise
                 except _Cancelled:
                     part.unlink(missing_ok=True)
                     raise Cancelled("任务已取消")
@@ -1007,6 +1303,7 @@ class Fetcher:
         ``race_done`` 通知其他慢候选尽早退出。
         """
         errors: list[str] = []
+        hard_4xx_flags: list[bool] = []
         lock = threading.Lock()
         winners: list[tuple[Source, str, int]] = []
         race_done = threading.Event()
@@ -1038,7 +1335,13 @@ class Fetcher:
             part.unlink(missing_ok=True)
             try:
                 written = self._stream_to(
-                    url, part, job, source, internal_stop, on_response=track_response
+                    url,
+                    part,
+                    job,
+                    source,
+                    internal_stop,
+                    on_response=track_response,
+                    allow_split=False,
                 )
                 if not verify(part, job.sha1, job.size, job.sha512):
                     raise DownloadError("校验失败（sha1 不匹配）")
@@ -1062,8 +1365,14 @@ class Fetcher:
                 return False
             except Exception as exc:  # noqa: BLE001
                 part.unlink(missing_ok=True)
+                hard = (
+                    isinstance(exc, urllib.error.HTTPError)
+                    and 400 <= exc.code < 500
+                    and exc.code != 429
+                )
                 with lock:
                     errors.append(f"{source.name} {url} → {exc}")
+                    hard_4xx_flags.append(hard)
                 self._note_failure(source, job_url, exc)
                 return False
 
@@ -1091,6 +1400,7 @@ class Fetcher:
                         raise Cancelled("任务已取消")
                     with lock:
                         errors.append(str(exc))
+                        hard_4xx_flags.append(False)
                     continue
                 if won:
                     source, job_url, written = winners[0]
@@ -1115,10 +1425,512 @@ class Fetcher:
             report.bytes_written = written
             return report
         if errors:
+            if self.retries > 1 and not (
+                hard_4xx_flags and all(hard_4xx_flags)
+            ):
+                # 至少有一个候选是瞬断/超时之类的可重试错误：交回 download()
+                # 的顺序重试流程（带退避），别让一次抖动直接炸掉整个任务。
+                return None
             report = DownloadReport()
             report.failures.append((job.describe(), " | ".join(errors)))
             return report
         return None
+
+    def _split_parts_for_single(self) -> int:
+        if self.split_max_parts > 0:
+            return int(self.split_max_parts)
+        threads = max(1, int(self.threads))
+        parts = min(MAX_SPLIT_PARTS, max(2, threads // 2))
+        return min(parts, threads)
+
+    def _stream_split(
+        self,
+        url: str,
+        part: Path,
+        job: DownloadJob,
+        source: Source,
+        should_stop: Callable[[], bool] | None,
+        max_parts: int,
+        extra_budget: threading.Semaphore | None = None,
+    ) -> int:
+        if not self.split_download or max_parts < 2:
+            raise _SplitUnsupported("分片下载已关闭或分片数不足 2")
+        if job.size is not None and job.size < self.split_threshold:
+            raise _SplitUnsupported("文件小于分片阈值")
+
+        insecure = False
+        target_url = url
+        total = 0
+        raw_length = None
+        accept_ranges = ""
+        while True:
+            if should_stop is not None and should_stop():
+                raise Cancelled("任务已取消")
+            try:
+                with open_request(
+                    url,
+                    method="HEAD",
+                    timeout=self.timeout,
+                    insecure=insecure,
+                    proxy_mode=self.proxy_mode,
+                ) as response:
+                    target_url = getattr(response, "url", "") or url
+                    raw_length = response.headers.get("Content-Length")
+                    accept_ranges = str(
+                        response.headers.get("Accept-Ranges") or ""
+                    )
+                break
+            except Exception as exc:  # noqa: BLE001
+                if not insecure and source.allow_insecure_tls and _is_cert_error(exc):
+                    insecure = True
+                    continue
+                raise _SplitUnsupported(f"HEAD 探测失败：{exc}") from exc
+
+        try:
+            total = int(raw_length) if raw_length is not None else 0
+        except (TypeError, ValueError):
+            total = 0
+        if total <= 0:
+            raise _SplitUnsupported("HEAD 缺少有效 Content-Length")
+        if total > MAX_DOWNLOAD_BYTES:
+            raise DownloadError(
+                f"文件过大（{total} 字节），超过下载上限：{job.describe()}"
+            )
+        if total < self.split_threshold:
+            raise _SplitUnsupported("文件小于分片阈值")
+        if "bytes" not in accept_ranges.lower():
+            raise _SplitUnsupported("服务器未声明 Accept-Ranges: bytes")
+
+        n = min(max_parts, total // SPLIT_MIN_PART_BYTES)
+        if n < 2:
+            raise _SplitUnsupported("可分片数不足 2")
+
+        acquired = 0
+        try:
+            if extra_budget is not None:
+                if total >= 8 * 1024 * 1024 and n > 1:
+                    waited = 0.0
+                    while waited < 2.0:
+                        if should_stop is not None and should_stop():
+                            raise Cancelled("任务已取消")
+                        if extra_budget.acquire(timeout=0.2):
+                            acquired += 1
+                            break
+                        waited += 0.2
+                if acquired > 0 or total < 8 * 1024 * 1024:
+                    while acquired < n - 1:
+                        if extra_budget.acquire(blocking=False):
+                            acquired += 1
+                        else:
+                            break
+                actual_n = 1 + acquired
+            else:
+                actual_n = n
+            if actual_n < 2:
+                raise _SplitUnsupported("没有可用的分片并发额度")
+
+            chunks: list[tuple[int, int, int]] = []
+            if total > actual_n * SPLIT_CHUNK_BYTES:
+                start = 0
+                chunk_id = 0
+                while start < total:
+                    end = min(start + SPLIT_CHUNK_BYTES, total) - 1
+                    if end + 1 < total and total - (end + 1) < SPLIT_MIN_PART_BYTES:
+                        end = total - 1
+                    chunks.append((chunk_id, start, end))
+                    chunk_id += 1
+                    start = end + 1
+            else:
+                base = total // actual_n
+                rem = total % actual_n
+                start = 0
+                for index in range(actual_n):
+                    length = base + (1 if index < rem else 0)
+                    end = start + length - 1
+                    chunks.append((index, start, end))
+                    start = end + 1
+
+            part.parent.mkdir(parents=True, exist_ok=True)
+            with part.open("wb") as handle:
+                handle.truncate(total)
+
+            abort_event = threading.Event()
+            state_lock = threading.Lock()
+            progress_lock = threading.Lock()
+            write_lock = threading.Lock()
+            active_responses: list[object] = []
+            pending = list(reversed(chunks))
+            active_chunks: dict[int, tuple[int, int, float, object | None]] = {}
+            completed_chunks: set[int] = set()
+            hedged_chunks: set[int] = set()
+            chunk_counts = [0] * len(chunks)
+            written_total = 0
+            describe_label = job.describe()
+
+            def abort_all() -> None:
+                abort_event.set()
+                with state_lock:
+                    targets = list(active_responses)
+                for resp in targets:
+                    if hasattr(resp, "abort"):
+                        resp.abort()
+
+            def track_response(resp) -> None:
+                with state_lock:
+                    active_responses.append(resp)
+                if abort_event.is_set() and hasattr(resp, "abort"):
+                    resp.abort()
+
+            def untrack_response(resp) -> None:
+                with state_lock:
+                    try:
+                        active_responses.remove(resp)
+                    except ValueError:
+                        pass
+
+            def fetch_chunk(cid: int, start: int, end: int) -> None:
+                nonlocal written_total
+                expected = end - start + 1
+                attempts = max(1, self.retries)
+                for attempt in range(attempts):
+                    if should_stop is not None and should_stop():
+                        raise Cancelled("任务已取消")
+                    if abort_event.is_set():
+                        raise _SplitAborted()
+                    with state_lock:
+                        if cid in completed_chunks:
+                            return
+                    if attempt > 0:
+                        with progress_lock:
+                            old = chunk_counts[cid]
+                            if old:
+                                chunk_counts[cid] = 0
+                                written_total = max(0, written_total - old)
+                    try:
+                        with open_request(
+                            target_url,
+                            headers={"Range": f"bytes={start}-{end}"},
+                            timeout=self.timeout,
+                            insecure=insecure,
+                            proxy_mode=self.proxy_mode,
+                        ) as response:
+                            if response.status != 206:
+                                raise _SplitUnsupported(
+                                    f"服务器 Range 返回 HTTP {response.status}"
+                                )
+                            with state_lock:
+                                if cid in completed_chunks or abort_event.is_set():
+                                    raise _SplitAborted()
+                                started_at = active_chunks.get(
+                                    cid, (start, end, time.monotonic(), None)
+                                )[2]
+                                active_chunks[cid] = (
+                                    start,
+                                    end,
+                                    started_at,
+                                    response,
+                                )
+                            track_response(response)
+                            try:
+                                remaining = expected
+                                buf = bytearray()
+                                buf_offset = start
+
+                                def flush_buf() -> None:
+                                    nonlocal buf_offset
+                                    if not buf:
+                                        return
+                                    with write_lock:
+                                        with state_lock:
+                                            if (
+                                                cid in completed_chunks
+                                                or abort_event.is_set()
+                                            ):
+                                                raise _SplitAborted()
+                                        with part.open("r+b") as sink:
+                                            sink.seek(buf_offset)
+                                            sink.write(buf)
+                                    buf_offset += len(buf)
+                                    buf.clear()
+
+                                while remaining > 0:
+                                    if should_stop is not None and should_stop():
+                                        raise Cancelled("任务已取消")
+                                    if abort_event.is_set():
+                                        raise _SplitAborted()
+                                    with state_lock:
+                                        if cid in completed_chunks:
+                                            raise _SplitAborted()
+                                    data_chunk = response.read(
+                                        min(CHUNK, remaining)
+                                    )
+                                    if not data_chunk:
+                                        break
+                                    buf.extend(data_chunk)
+                                    remaining -= len(data_chunk)
+                                    if len(buf) >= 262144 or remaining == 0:
+                                        flush_buf()
+                                    with progress_lock:
+                                        with state_lock:
+                                            if cid in completed_chunks:
+                                                raise _SplitAborted()
+                                        new_count = min(
+                                            expected,
+                                            chunk_counts[cid] + len(data_chunk),
+                                        )
+                                        delta = new_count - chunk_counts[cid]
+                                        if delta > 0:
+                                            chunk_counts[cid] = new_count
+                                            written_total = min(
+                                                total, written_total + delta
+                                            )
+                                            if self.progress is not None:
+                                                self.progress(
+                                                    written_total,
+                                                    total,
+                                                    describe_label,
+                                                )
+                                if remaining != 0:
+                                    raise DownloadError(
+                                        f"分片不完整（{start}-{end} 缺 {remaining} 字节）："
+                                        f"{describe_label}"
+                                    )
+                                flush_buf()
+                            finally:
+                                untrack_response(response)
+                        with state_lock:
+                            if cid in completed_chunks:
+                                return
+                            completed_chunks.add(cid)
+                            active_chunks.pop(cid, None)
+                        return
+                    except (_SplitUnsupported, _SplitAborted, Cancelled):
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        with state_lock:
+                            if cid in completed_chunks:
+                                raise _SplitAborted() from exc
+                        if abort_event.is_set():
+                            raise _SplitAborted() from exc
+                        if (
+                            isinstance(exc, urllib.error.HTTPError)
+                            and exc.code == 416
+                        ):
+                            raise _SplitUnsupported("服务器拒绝 Range（416）") from exc
+                        if (
+                            isinstance(exc, urllib.error.HTTPError)
+                            and 400 <= exc.code < 500
+                            and exc.code != 429
+                        ):
+                            raise DownloadError(
+                                f"分片下载失败（{start}-{end}）：{exc}"
+                            ) from exc
+                        if attempt == attempts - 1:
+                            raise DownloadError(
+                                f"分片下载失败（{start}-{end}）：{exc}"
+                            ) from exc
+                        time.sleep(_retry_delay(exc, attempt))
+
+            def hedge_chunk(cid: int, start: int, end: int) -> None:
+                nonlocal written_total
+                expected = end - start + 1
+                if should_stop is not None and should_stop():
+                    raise Cancelled("任务已取消")
+                if abort_event.is_set():
+                    return
+                with state_lock:
+                    if cid in completed_chunks:
+                        return
+                try:
+                    response = open_request(
+                        target_url,
+                        headers={"Range": f"bytes={start}-{end}"},
+                        timeout=self.timeout,
+                        insecure=insecure,
+                        proxy_mode=self.proxy_mode,
+                    )
+                except Cancelled:
+                    raise
+                except Exception:  # noqa: BLE001 - 对冲失败就交给原请求
+                    return
+                data = bytearray()
+                try:
+                    track_response(response)
+                    try:
+                        if response.status != 206:
+                            return
+                        while len(data) < expected:
+                            if should_stop is not None and should_stop():
+                                raise Cancelled("任务已取消")
+                            if abort_event.is_set():
+                                return
+                            piece = response.read(
+                                min(CHUNK, expected - len(data))
+                            )
+                            if not piece:
+                                break
+                            data.extend(piece)
+                    finally:
+                        untrack_response(response)
+                except Cancelled:
+                    raise
+                except Exception:  # noqa: BLE001 - 对冲失败不报错
+                    return
+                finally:
+                    if hasattr(response, "abort"):
+                        response.abort()
+                if len(data) != expected:
+                    return
+                abort_target = None
+                with write_lock:
+                    with state_lock:
+                        if cid in completed_chunks or abort_event.is_set():
+                            return
+                        with part.open("r+b") as sink:
+                            sink.seek(start)
+                            sink.write(data)
+                        completed_chunks.add(cid)
+                        entry = active_chunks.pop(cid, None)
+                        if entry is not None:
+                            abort_target = entry[3]
+                with progress_lock:
+                    old = chunk_counts[cid]
+                    chunk_counts[cid] = expected
+                    written_total = min(
+                        total, max(0, written_total - old) + expected
+                    )
+                    if self.progress is not None:
+                        self.progress(written_total, total, describe_label)
+                if abort_target is not None and hasattr(abort_target, "abort"):
+                    try:
+                        abort_target.abort()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            def worker() -> None:
+                while True:
+                    if should_stop is not None and should_stop():
+                        raise Cancelled("任务已取消")
+                    if abort_event.is_set():
+                        return
+                    chunk = None
+                    hedge = None
+                    with state_lock:
+                        if pending:
+                            cid, start, end = pending.pop()
+                            active_chunks[cid] = (
+                                start,
+                                end,
+                                time.monotonic(),
+                                None,
+                            )
+                            chunk = (cid, start, end)
+                        else:
+                            if not active_chunks:
+                                return
+                            now = time.monotonic()
+                            for cid, (
+                                start,
+                                end,
+                                started,
+                                _response,
+                            ) in list(active_chunks.items()):
+                                if (
+                                    cid in completed_chunks
+                                    or cid in hedged_chunks
+                                ):
+                                    continue
+                                if now - started >= SPLIT_HEDGE_DELAY:
+                                    hedged_chunks.add(cid)
+                                    hedge = (cid, start, end)
+                                    break
+                    if chunk is not None:
+                        fetch_chunk(*chunk)
+                        continue
+                    if hedge is not None:
+                        hedge_chunk(*hedge)
+                        continue
+                    time.sleep(0.02)
+
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=actual_n)
+            futures = [pool.submit(worker) for _ in range(actual_n)]
+            failure: BaseException | None = None
+            completed_ok = False
+            try:
+                remaining_futures = set(futures)
+                while remaining_futures:
+                    if should_stop is not None and should_stop():
+                        abort_all()
+                        raise Cancelled("任务已取消")
+                    finished = [f for f in remaining_futures if f.done()]
+                    if not finished:
+                        with state_lock:
+                            all_done = (
+                                not pending
+                                and not active_chunks
+                                and len(completed_chunks) == len(chunks)
+                            )
+                        if all_done:
+                            break
+                        time.sleep(0.02)
+                        continue
+                    for future in finished:
+                        remaining_futures.discard(future)
+                        try:
+                            future.result()
+                        except _SplitAborted:
+                            continue
+                        except (_SplitUnsupported, Cancelled, DownloadError) as exc:
+                            abort_all()
+                            failure = exc
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            abort_all()
+                            failure = DownloadError(str(exc))
+                            break
+                    if failure is not None:
+                        break
+                    with state_lock:
+                        all_done = (
+                            not pending
+                            and not active_chunks
+                            and len(completed_chunks) == len(chunks)
+                        )
+                    if all_done:
+                        break
+                if failure is None:
+                    with state_lock:
+                        completed_ok = (
+                            not pending
+                            and not active_chunks
+                            and len(completed_chunks) == len(chunks)
+                        )
+            finally:
+                abort_all()
+                # 屏障：确保在 abort_event 置位前进入写盘的线程已关闭 part 句柄，
+                # 避免 Windows 下后续 os.replace / unlink 遇到 WinError 32。
+                with write_lock:
+                    pass
+                if not completed_ok:
+                    concurrent.futures.wait(futures, timeout=2.0)
+                pool.shutdown(wait=False)
+            if failure is not None:
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise failure
+            return total
+        except BaseException:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        finally:
+            if extra_budget is not None:
+                for _ in range(acquired):
+                    extra_budget.release()
 
     def _stream_to(
         self,
@@ -1128,12 +1940,35 @@ class Fetcher:
         source: Source,
         should_stop: Callable[[], bool] | None = None,
         on_response: Callable[[object], None] | None = None,
+        allow_split: bool = True,
+        max_split_parts: int | None = None,
+        extra_budget: threading.Semaphore | None = None,
     ) -> int:
+        if allow_split and self.split_download:
+            parts = (
+                max_split_parts
+                if max_split_parts is not None
+                else self._split_parts_for_single()
+            )
+            try:
+                return self._stream_split(
+                    url,
+                    part,
+                    job,
+                    source,
+                    should_stop,
+                    parts,
+                    extra_budget,
+                )
+            except _SplitUnsupported:
+                part.unlink(missing_ok=True)
         written = 0
         insecure = False
         while True:
             try:
-                with _open(url, self.timeout, insecure) as response:
+                with _open(
+                    url, self.timeout, insecure, proxy_mode=self.proxy_mode
+                ) as response:
                     if on_response is not None:
                         on_response(response)
                     raw_length = response.headers.get("Content-Length")
@@ -1191,10 +2026,32 @@ class Fetcher:
         if not job_list:
             return total
 
+        job_list.sort(key=lambda job: job.size or 0, reverse=True)
+        bulk = len(job_list) > 1
+        if bulk:
+            extra_budget = threading.Semaphore(
+                max(4, min(self.threads * 2, 32))
+            )
+            if self.split_max_parts > 0:
+                bulk_split_parts = min(6, self.split_max_parts)
+            else:
+                bulk_split_parts = min(6, max(2, self.threads // 2))
+        else:
+            extra_budget = None
+            bulk_split_parts = None
+
         def worker(job: DownloadJob) -> DownloadReport:
             if should_stop is not None and should_stop():
                 raise Cancelled("任务已取消")
             try:
+                if bulk:
+                    return self.download(
+                        job,
+                        should_stop=should_stop,
+                        _allow_race=False,
+                        _extra_budget=extra_budget,
+                        _max_split_parts=bulk_split_parts,
+                    )
                 return self.download(job, should_stop=should_stop)
             except Cancelled:
                 raise

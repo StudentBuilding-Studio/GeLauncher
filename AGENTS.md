@@ -54,7 +54,12 @@ GeLauncher 追求**干净、克制、有桌面原生质感**的界面，**坚决
 以下每一条都是真实踩过的硬坑，修改对应模块时务必严格遵守：
 
 ### 3.1 页面切换与防闪烁
-- 同容器内的页面/分页在初始化时全部预排在 `(row=0, column=0, sticky="nsew")`，切换只用 `tkraise()` 并包进 `app.transition(work)`（Win32 `WM_SETREDRAW`），严禁反复 `grid_remove()` / `grid()` 拆装 HWND。
+- 同容器内的页面/分页在初始化时全部预排在 `(row=0, column=0, sticky="nsew")`，切换只用 `tkraise()` 并包进 `app.transition(work, target=container)`（Win32 `WM_SETREDRAW`），严禁反复 `grid_remove()` / `grid()` 拆装 HWND。
+- **单 Canvas 导航栏与局部无擦除重绘**：
+  - 主侧边栏、设置页二级导航、实例详情页二级导航统一使用 [widgets.py](file:///d:/git/GeLauncher/gelauncher/ui/widgets.py) 的纯单 `tk.Canvas` 自绘 `NavList`（零子控件 HWND），严禁再回退用多 HWND `CTkButton`（否则切换 `fg_color` 时底层 `_text_label`/`_image_label` 会在 1–2 帧内闪现矩形选框）；`NavList` 字号必须用负数像素 `-round(size * scale)` 与 `CTkFont` 对齐。
+  - `freeze_redraw(container, child=True)` 仅冻结实际切换的子容器，避免连带冻结/重绘标题栏和导航栏；`unfreeze_redraw()` 必须使用 `RDW_NOERASE`（禁用 `RDW_ERASE`，防止先擦空白框再由 Tk 异步补画），并在 `RedrawWindow` 后紧跟 `root.update_idletasks()` 一次性冲刷 Tk 排队的 `Expose` 重绘。
+  - **严禁常开 `WS_EX_COMPOSITED`**（Windows 10/11 + CustomTkinter 下会导致高 CPU、滚动卡顿与圆角黑块）。
+  - `on_show()` / `refresh()` / `SmoothScrollFrame.scroll_to_top()` 须按状态或指纹跳过无变更的重复写入与重绘。
 
 ### 3.2 对话框 `Dialog`、模态、`_poll()` 与下拉菜单
 - 所有弹窗必须继承 `gelauncher/ui/widgets.py` 的 `Dialog`：
@@ -62,6 +67,7 @@ GeLauncher 追求**干净、克制、有桌面原生质感**的界面，**坚决
   - 必须保留模块级 `_ACTIVE_DIALOGS` / `_DIALOG_OBSERVED_ROOTS` 常驻 `<Unmap>` / `<Map>` 监听，**严禁在顶层窗口上调用 `owner.unbind("<Map>", funcid)`**（CPython tkinter 的 `unbind` 会清空同一事件下的全部绑定）。
   - **Windows 最小化离屏模态死锁红线**：Windows 最小化窗口坐标为 `(-32000, -32000)` 而 `winfo_width/height` 仍大于 `1`。弹窗定位（`Dialog.center_on_parent`、`DangerConfirmDialog._safe_geometry`）必须同时检测 `state() == "iconic"`、`not winfo_viewable()` 及负离屏坐标并把几何夹紧到屏幕可视区；主窗恢复时 `_restore_owner_dialogs()` 需先重居中再恢复 `grab_set`；`close_later()` 必须先标 `_closing = True` 并 `grab_release()` 再 `withdraw()`，防止过渡期复活或离屏抢占输入。
   - **主线程 `_poll()` 防阻塞与游戏退出收尾红线**：`_poll()` 严禁在消息消费循环内同步进入 `wait_window()` 模态等待；必须先处理完 `stopped` 等状态恢复并在 `finally` 中保证重排（且设单帧消息上限），再通过 `after_idle` 异步弹出崩溃/失败提示。游戏进程退出后须短暂 `join` 日志泵并自动关闭日志 `sink` 与管道流；旧版 Alpha（`AlphaVanillaTweaker`）关窗硬编码 `System.exit(1)`，通过 `launch.is_expected_legacy_exit()` 结合运行时长与日志特征精准识别，不可粗暴吞掉非 0 退出码。
+  - 确认框 `DangerConfirmDialog` 支持倒计时（`countdown`）并在 `destroy()` 中取消 `_countdown_after` 计时器；弹窗左侧图标统一使用 `icons.dialog_badge_ctk_image()`（零 PIL 正圆 SDF 矢量徽标），不再使用 `CTkLabel(text="?")` 或原生 `messagebox.askyesno` 弹系统蓝问号。
   - 下拉框统一用 `Combo` / `DropdownButton` / `DropdownPopup`，严禁再继承 `ctk.CTkComboBox`；`DropdownPopup._pick()` 必须经由 `after_idle` 异步派发回调，避免在 `<Button-1>` 回调栈内同步进入 `wait_window()`。
 
 ### 3.2.1 长列表虚拟滚动与搜索防抖（`InstanceList`）
@@ -78,12 +84,23 @@ GeLauncher 追求**干净、克制、有桌面原生质感**的界面，**坚决
   - 齿轮、多边形等复杂轮廓用精确闭合折线/线段 SDF 绘制，避免极坐标近似梯度造成锯齿毛刺。
 
 ### 3.4 老版本与 Java 选择
-- 凡涉及判断实例所需 Java 版本，**一律调用 `version.required_java_version()` 与 `java_major_compatible()`**，禁止直接读可能为 `None` 的 `version.java_version` 或手写 `major >= required`（1.16.5 及以下 / LaunchWrapper 实例必须用 Java 8，不能误配 Java 17/21/25）。
+- 凡涉及判断实例所需 Java 版本，**一律调用 `version.required_java_version()`、`java_major_compatible()` 与三级兼容判定 `evaluate_java_compatibility()`**（`ok` / `soft_warn` / `incompatible`），禁止直接读可能为 `None` 的 `version.java_version` 或手写 `major >= required`：
+  - 1.12.2 及以下、`LaunchWrapper`、以及 1.13–1.16.5 Forge/Fabric 仍严格约束 Java 8；
+  - 1.13–1.16.5 纯原版（`VersionJson.allows_newer_java_soft()`）默认自动推荐 Java 8，但在用户手动指定更高版本 Java 时判为 `soft_warn` 温和提示并直接放行。
+- **启动前 Java 检查遵循缓存优先**：先查启动时静默扫好的本地 Java 列表，仅当列表无兼容版本时才重扫一次；手动指定不兼容 Java 但本机已有兼容版本时，提示一键改用本机 Java 或仍强行启动，绝不诱导重复下载 Temurin JDK。
+- 全局设置页与实例设置页的「自动」Java 选项统一引用 `pages.AUTO_JAVA_LABEL`（`"自动"`），禁止两处各写一份文案。
 
-### 3.5 网络下载、日志与安全底线
-- 所有二进制下载必须先写 `.part`、限制大小上限、校验哈希（SHA-1 / SHA-256）通过后再 `os.replace`，失败/取消立即删 `.part`；缺失校验值宁可拒绝执行也不放行。
-- 下载器遵循按文件多源降级与 4xx 快速失败，元数据请求支持 gzip 与断网过期缓存兜底。
-- **绝不在任何日志、异常弹窗或 CLI 输出中打印 `access_token`、`refresh_token`、CurseForge API Key 或发布令牌**。
+### 3.5 网络下载、代理、补全与安全底线
+- 所有二进制下载必须先写 `.part`、限制大小上限、校验哈希（SHA-1 / SHA-256 / SHA-512）通过后再 `os.replace`，失败/取消立即删 `.part`；缺失校验值宁可拒绝执行也不放行。
+- **批量并发与大文件分片红线**：
+  - `Fetcher.download_all()` 多文件批量下载时必须关闭单文件嵌套 `race`（否则临时 `ThreadPoolExecutor` 会让线程局部 `_CONN_LOCAL` 的 HTTP Keep-Alive 复用率归零并白卡 `wait`），按已知体积降序调度；assets 批量补全同步走 `for_bulk_assets`。
+  - 大文件（≥ 4 MB）HTTP `Range` 动态 2 MiB 分块 + 尾部慢块对冲重试（hedging）在阻塞读网络期间**绝不持有 `part` 文件句柄**，退出前须过 `write_lock` 屏障，防止 Windows 下对冲胜出后 `os.replace` 触发 `WinError 32`；不支持 206 时无缝回退单连接。
+- **代理分流与游戏 JVM 透传红线**：
+  - 代理配置变化或切换 `set_proxy_mode()` 必须清空 `_HEALTH`/`_DEAD` 缓存；下载器支持 `auto`（国内已知镜像 `bangbang93.com` / `mcimirror.top` / `cnb.cool` 自动直连）/ `direct` / `system` 三档并联动 Windows `ProxyOverride` 与 `NO_PROXY`。
+  - `launch.prepare()` 向游戏 JVM 透传系统代理独立于下载代理开关，**严禁注入 `-Djava.net.useSystemProxies=true`**（实测 Windows Java 8 会把 MC 原始 TCP `socket://` 联机误劫持为 SOCKS）；仅注入 `-Dhttp/https.proxyHost/Port` 与 `-Dhttp.nonProxyHosts`，并对回环本地代理做存活探测、跳过带认证代理、尊重用户自定义代理 JVM 参数。
+- **整合包补全与进度回调约定**：
+  - `gelauncher-modpack.json` 持久化结构化 `manifestFiles`；`repair_instance()` 兼容 `inheritsFrom`、先下缺失 `asset_index` 再展开资源、补全缺失/未解析的整合包文件，且统一遵守 4 参数 `progress(stage, done, total, label)` 签名；整合包实时速率/进度通过 `files_status` 仅刷新日志窗口顶部状态栏，不写入日志正文和日志文件。
+- **绝不在任何日志、异常弹窗、JVM 参数或 CLI 输出中打印 `access_token`、`refresh_token`、代理密码、CurseForge API Key 或发布令牌**。
 - 启动器自身运行日志统一经由 `gelauncher/core/app_log.py`（`AppLogger`）写入 `%APPDATA%\GeLauncher\logs\gelauncher.log`（20 MB 自动轮转，遵循 `GELAUNCHER_CONFIG_DIR` 隔离），与各实例游戏日志分离。
 
 ### 3.6 Nuitka 4.4 单文件打包与自动更新红线

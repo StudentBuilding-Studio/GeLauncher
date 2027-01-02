@@ -104,9 +104,15 @@ class Config:
     max_memory_mb: int = 2048
     width: int | None = None
     height: int | None = None
-    show_log_window: bool = True
+    show_log_window: bool = False
     #: 下载源："auto" / "official" / "mirror"
     download_source: str = "auto"
+    #: 下载代理："auto" / "direct" / "system"
+    download_proxy: str = "auto"
+    #: 同时下载的文件数量（1..64）
+    download_threads: int = 16
+    #: 大文件是否启用 HTTP Range 分片并行下载
+    download_split: bool = True
     #: CurseForge API key（导入 CurseForge 整合包时用来查文件名和下载地址）
     curse_api_key: str = ""
     #: 主窗口最后的位置/尺寸（"1040x680+100+50"）
@@ -231,6 +237,26 @@ class Config:
 
         if self.download_source not in ("auto", "official", "mirror"):
             self.download_source = "auto"
+        if self.download_proxy not in ("auto", "direct", "system"):
+            self.download_proxy = "auto"
+
+        from .core.net import (
+            DEFAULT_DOWNLOAD_THREADS,
+            MAX_DOWNLOAD_THREADS,
+            MIN_DOWNLOAD_THREADS,
+        )
+
+        if isinstance(self.download_threads, bool):
+            self.download_threads = DEFAULT_DOWNLOAD_THREADS
+        else:
+            try:
+                threads = int(self.download_threads)
+            except (TypeError, ValueError):
+                threads = DEFAULT_DOWNLOAD_THREADS
+            self.download_threads = max(
+                MIN_DOWNLOAD_THREADS, min(MAX_DOWNLOAD_THREADS, threads)
+            )
+        self.download_split = bool(self.download_split)
 
         if self.appearance not in ("system", "light", "dark"):
             self.appearance = "system"

@@ -465,6 +465,44 @@ class VersionJson:
                 return inferred
         return None
 
+    def allows_newer_java_soft(self) -> bool:
+        """1.13–1.16.5 纯原版允许用更高版本 Java 软警告启动。"""
+        if self.required_java_version() != 8:
+            return False
+        if self.minecraft_arguments:
+            return False
+        main = (self.main_class or "").lower()
+        if "launchwrapper" in main:
+            return False
+        for token in ("fabric", "quilt", "forge", "cpw.mods"):
+            if token in main:
+                return False
+        names = " ".join(self.library_names()).lower()
+        for token in (
+            "net.minecraftforge",
+            "net.neoforged",
+            "cpw.mods",
+            "net.fabricmc",
+            "org.quiltmc",
+            "optifine",
+        ):
+            if token in names:
+                return False
+        import re
+
+        minor: int | None = None
+        for candidate in (self.client_version, self.inherits_from, self.id):
+            text = str(candidate or "").strip()
+            if not text:
+                continue
+            match = re.search(r"(?<!\d)1\.(\d+)", text)
+            if match:
+                minor = int(match.group(1))
+                break
+        if minor is None:
+            return False
+        return 13 <= minor <= 16
+
     def describe(self) -> str:
         """一行摘要，CLI/日志里用。"""
         return (

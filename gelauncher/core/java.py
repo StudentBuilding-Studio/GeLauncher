@@ -207,6 +207,22 @@ def java_major_compatible(required_major: int | None, actual_major: int) -> bool
     return actual_major >= required_major
 
 
+def evaluate_java_compatibility(version, actual_major: int) -> str:
+    """三级兼容判定：ok / soft_warn / incompatible。"""
+    required = version.required_java_version()
+    if required is None:
+        return "ok"
+    if java_major_compatible(required, actual_major):
+        return "ok"
+    if (
+        required <= 8
+        and actual_major > 8
+        and version.allows_newer_java_soft()
+    ):
+        return "soft_warn"
+    return "incompatible"
+
+
 def choose_java(
     required_major: int | None,
     paths,

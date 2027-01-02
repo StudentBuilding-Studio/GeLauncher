@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
+import threading
 import time as time_module
 import urllib.parse
 import zipfile
 import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -333,6 +336,97 @@ def test_install_modpack_rejects_existing_instance(tmp_path, monkeypatch):
             info=info,
             fetcher=object(),
         )
+
+
+def test_install_modpack_real_fetcher_reports_files_status(
+    tmp_path, monkeypatch
+):
+    payload = b"mod-data-" * 20000
+    digest = hashlib.sha1(payload).hexdigest()
+
+    class ModHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ModHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        long_name = "verylongname" * 4 + ".jar"
+        manifest = {
+            "name": "状态包",
+            "versionId": "1",
+            "dependencies": {"minecraft": "1.20.1"},
+            "files": [
+                {
+                    "path": f"mods/{long_name}",
+                    "downloads": ["https://cdn.example/mod.jar"],
+                    "hashes": {"sha1": digest},
+                    "fileSize": len(payload),
+                }
+            ],
+        }
+        archive = _zip(
+            tmp_path / "status.mrpack",
+            {"modrinth.index.json": json.dumps(manifest).encode()},
+        )
+        layout = GameLayout(tmp_path / ".minecraft")
+        monkeypatch.setattr(
+            modpack.install_vanilla, "install_version", _fake_vanilla_install
+        )
+        source = net.Source(
+            name="official",
+            host_map=(
+                (
+                    "cdn.example",
+                    f"http://127.0.0.1:{server.server_address[1]}",
+                ),
+            ),
+        )
+        fetcher = net.Fetcher(
+            sources=(source,),
+            retries=1,
+            timeout=5,
+            threads=2,
+            race=False,
+        )
+        stages: list[tuple[str, str]] = []
+
+        def progress(stage: str, message: str) -> None:
+            stages.append((stage, message))
+
+        info = modpack.detect(archive)
+        report = modpack.install_modpack(
+            layout,
+            archive,
+            instance_name="状态包",
+            info=info,
+            fetcher=fetcher,
+            progress=progress,
+        )
+        assert report.ok
+        status_messages = [
+            message for stage, message in stages if stage == "files_status"
+        ]
+        assert status_messages
+        assert any("下载 " in message and "MB" in message for message in status_messages)
+        assert any("…" in message for message in status_messages)
+        assert any(
+            stage == "files" and "完成" in message for stage, message in stages
+        )
+        assert (
+            layout.version_dir("状态包") / "mods" / long_name
+        ).read_bytes() == payload
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_detect_mcbbs_packmeta_uses_game_addon(tmp_path):
@@ -1027,6 +1121,274 @@ def test_partial_download_failure_keeps_instance_and_records_failed(tmp_path, mo
     assert metadata["failed"] == ["mods/bad.jar"]
 
 
+def test_install_modpack_writes_manifest_files(tmp_path, monkeypatch):
+    manifest = {
+        "name": "manifest",
+        "versionId": "1",
+        "dependencies": {"minecraft": "1.20.1"},
+        "files": [
+            {
+                "path": "mods/example.jar",
+                "downloads": ["https://cdn.example/example.jar"],
+                "hashes": {"sha1": "abc", "sha512": "def"},
+                "fileSize": 321,
+            }
+        ],
+    }
+    archive = _zip(
+        tmp_path / "manifest.mrpack",
+        {"modrinth.index.json": json.dumps(manifest).encode()},
+    )
+    layout = GameLayout(tmp_path / ".minecraft")
+    monkeypatch.setattr(modpack.install_vanilla, "install_version", _fake_vanilla_install)
+    info = modpack.detect(archive)
+    modpack.install_modpack(
+        layout, archive, instance_name="mf", info=info, fetcher=RecordingFetcher()
+    )
+    metadata = json.loads(
+        (layout.version_dir("mf") / "gelauncher-modpack.json").read_text(encoding="utf-8")
+    )
+    assert metadata["manifestFiles"] == [
+        {
+            "path": "mods/example.jar",
+            "urls": ["https://cdn.example/example.jar"],
+            "sha1": "abc",
+            "sha512": "def",
+            "size": 321,
+            "projectId": None,
+            "fileId": None,
+            "required": True,
+        }
+    ]
+
+
+def test_install_curse_metadata_records_resolved_batch_fields(tmp_path, monkeypatch):
+    archive = _zip(
+        tmp_path / "c_batch.zip",
+        {
+            "manifest.json": json.dumps(
+                {
+                    "manifestType": "minecraftModpack",
+                    "name": "cb",
+                    "minecraft": {"version": "1.20.1", "modLoaders": [{"id": "forge-47.4.16"}]},
+                    "files": [{"projectID": 11, "fileID": 22}],
+                }
+            ).encode()
+        },
+    )
+    layout = GameLayout(tmp_path / ".minecraft")
+    monkeypatch.setattr(modpack, "_install_loader", lambda *a, **k: False)
+    monkeypatch.setattr(modpack.install_vanilla, "install_version", _fake_vanilla_install)
+    monkeypatch.setattr(
+        modpack,
+        "_resolve_curse_batch",
+        lambda entries, key, cancel=None, max_workers=6: {
+            (11, 22): ("mods/resolved.jar", ["https://cdn/resolved.jar"], "a" * 40, 123)
+        },
+    )
+    info = modpack.detect(archive)
+    modpack.install_modpack(
+        layout,
+        archive,
+        instance_name="cb",
+        info=info,
+        curse_api_key="KEY",
+        fetcher=RecordingFetcher(payload=b"x"),
+    )
+    metadata = json.loads(
+        (layout.version_dir("cb") / "gelauncher-modpack.json").read_text(encoding="utf-8")
+    )
+    assert metadata["manifestFiles"][0] == {
+        "path": "mods/resolved.jar",
+        "urls": ["https://cdn/resolved.jar"],
+        "sha1": "a" * 40,
+        "sha512": None,
+        "size": 123,
+        "projectId": 11,
+        "fileId": 22,
+        "required": True,
+    }
+    assert metadata["failed"] == []
+    assert metadata["unresolved"] == []
+
+
+def test_repair_modpack_files_modrinth_missing_and_skips_valid(tmp_path):
+    layout = GameLayout(tmp_path / ".minecraft")
+    root = layout.version_dir("mp")
+    root.mkdir(parents=True, exist_ok=True)
+    existing = root / "mods" / "ok.jar"
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_bytes(b"valid")
+    metadata = {
+        "provider": "Modrinth",
+        "name": "mp",
+        "version": "1",
+        "gameVersion": "1.20.1",
+        "loader": None,
+        "loaderVersion": None,
+        "notes": [],
+        "files": ["mods/ok.jar", "mods/missing.jar"],
+        "failed": ["mods/missing.jar"],
+        "unresolved": [],
+        "manifestFiles": [
+            {
+                "path": "mods/ok.jar",
+                "urls": ["https://cdn.example/ok.jar"],
+                "sha1": None,
+                "sha512": None,
+                "size": 5,
+                "projectId": None,
+                "fileId": None,
+                "required": True,
+            },
+            {
+                "path": "mods/missing.jar",
+                "urls": ["https://cdn.example/missing.jar"],
+                "sha1": None,
+                "sha512": None,
+                "size": 6,
+                "projectId": None,
+                "fileId": None,
+                "required": True,
+            },
+        ],
+    }
+    (root / "gelauncher-modpack.json").write_text(
+        json.dumps(metadata), encoding="utf-8"
+    )
+    fetcher = RecordingFetcher(payload=b"fixed!")
+    result = modpack.repair_modpack_files(layout, "mp", fetcher=fetcher)
+    assert result is not None
+    assert result.checked == 2
+    assert result.downloads.skipped == 1
+    assert result.downloads.downloaded == 1
+    assert result.unresolved == []
+    assert result.notes == []
+    assert [job.label for job in fetcher.jobs] == ["mods/missing.jar"]
+    assert (root / "mods" / "missing.jar").read_bytes() == b"fixed!"
+    updated = json.loads((root / "gelauncher-modpack.json").read_text(encoding="utf-8"))
+    assert updated["failed"] == []
+    assert updated["unresolved"] == []
+    assert [item["path"] for item in updated["manifestFiles"]] == [
+        "mods/ok.jar",
+        "mods/missing.jar",
+    ]
+
+
+def test_repair_modpack_files_curse_batch_and_single_fallback(tmp_path, monkeypatch):
+    layout = GameLayout(tmp_path / ".minecraft")
+    root = layout.version_dir("cf")
+    root.mkdir(parents=True, exist_ok=True)
+    metadata = {
+        "provider": "CurseForge",
+        "files": ["", ""],
+        "failed": ["project 11", "project 33"],
+        "unresolved": ["project 11", "project 33"],
+        "manifestFiles": [
+            {
+                "path": "",
+                "urls": [],
+                "sha1": None,
+                "sha512": None,
+                "size": None,
+                "projectId": 11,
+                "fileId": 22,
+                "required": True,
+            },
+            {
+                "path": "",
+                "urls": [],
+                "sha1": None,
+                "sha512": None,
+                "size": None,
+                "projectId": 33,
+                "fileId": 44,
+                "required": True,
+            },
+        ],
+    }
+    (root / "gelauncher-modpack.json").write_text(
+        json.dumps(metadata), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        modpack,
+        "_resolve_curse_batch",
+        lambda entries, key, cancel=None, max_workers=6: {
+            (11, 22): ("mods/batch.jar", ["https://cdn/batch.jar"], "b" * 40, 7)
+        },
+    )
+    monkeypatch.setattr(
+        modpack,
+        "_curse_file",
+        lambda project, file, key: ("single.jar", ["https://cdn/single.jar"]),
+    )
+    fetcher = RecordingFetcher(payload=b"payload")
+    result = modpack.repair_modpack_files(
+        layout, "cf", fetcher=fetcher, curse_api_key="KEY"
+    )
+    assert result is not None
+    assert result.downloads.downloaded == 2
+    assert result.unresolved == []
+    assert sorted(job.label for job in fetcher.jobs) == [
+        "mods/batch.jar",
+        "mods/single.jar",
+    ]
+    updated = json.loads((root / "gelauncher-modpack.json").read_text(encoding="utf-8"))
+    assert updated["failed"] == []
+    assert updated["unresolved"] == []
+    paths = [item["path"] for item in updated["manifestFiles"]]
+    assert paths == ["mods/batch.jar", "mods/single.jar"]
+    assert updated["manifestFiles"][0]["sha1"] == "b" * 40
+    assert updated["manifestFiles"][0]["size"] == 7
+    assert updated["manifestFiles"][0]["urls"] == ["https://cdn/batch.jar"]
+
+
+def test_repair_modpack_files_legacy_missing_and_present(tmp_path):
+    layout = GameLayout(tmp_path / ".minecraft")
+    root = layout.version_dir("old")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "mods").mkdir(parents=True, exist_ok=True)
+    (root / "mods" / "present.jar").write_bytes(b"x")
+    metadata = {
+        "provider": "Modrinth",
+        "files": ["mods/present.jar", "mods/lost.jar"],
+        "failed": ["mods/lost.jar"],
+        "unresolved": [],
+    }
+    (root / "gelauncher-modpack.json").write_text(
+        json.dumps(metadata), encoding="utf-8"
+    )
+    result = modpack.repair_modpack_files(layout, "old", fetcher=RecordingFetcher())
+    assert result is not None
+    assert result.unresolved == ["mods/lost.jar"]
+    assert result.notes == [
+        "有 1 个旧版导入缺失的整合包文件缺少下载信息，无法自动补全，请重新导入整合包"
+    ]
+    assert result.checked == 2
+
+    (root / "mods" / "lost.jar").write_bytes(b"y")
+    metadata["failed"] = []
+    (root / "gelauncher-modpack.json").write_text(
+        json.dumps(metadata), encoding="utf-8"
+    )
+    result2 = modpack.repair_modpack_files(layout, "old", fetcher=RecordingFetcher())
+    assert result2 is not None
+    assert result2.unresolved == []
+    assert result2.notes == []
+
+
+def test_repair_modpack_files_corrupt_metadata_returns_note(tmp_path):
+    layout = GameLayout(tmp_path / ".minecraft")
+    root = layout.version_dir("bad")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "gelauncher-modpack.json").write_text("{broken", encoding="utf-8")
+    result = modpack.repair_modpack_files(layout, "bad", fetcher=RecordingFetcher())
+    assert result is not None
+    assert result.unresolved == []
+    assert result.notes
+    assert "损坏" in result.notes[0]
+
+
 # --------------------------------------------------------------------------- #
 # 加载器 Java 兼容选择 + CLI 回滚/退出码 + UI 并发守卫
 # --------------------------------------------------------------------------- #
@@ -1177,3 +1539,107 @@ def test_ui_import_modpack_busy_guard_does_not_begin_task(tmp_path):
     assert result is not None
     assert "还没结束" in result
     assert fake.begin_called is False
+
+
+def test_curse_batch_queries_chunks_concurrently(monkeypatch):
+    entries = [
+        modpack.ModpackFile(path="", project_id=i, file_id=1000 + i)
+        for i in range(1, 42)
+    ]
+    barrier = threading.Barrier(2, timeout=5)
+
+    def fake_curse_json(path, api_key, *, method="GET", payload=None):
+        assert path == "/mods/files"
+        barrier.wait()
+        ids = payload["fileIds"]
+        return {
+            "data": [
+                {"id": fid, "fileName": f"m{fid}.jar", "fileLength": 1}
+                for fid in ids
+            ]
+        }
+
+    monkeypatch.setattr(modpack, "_curse_json", fake_curse_json)
+    results = modpack._resolve_curse_batch(entries, "", max_workers=2)
+    assert len(results) == 41
+    assert all(path.startswith("mods/") for path, _urls, _sha1, _size in results.values())
+
+
+def test_install_curse_single_fallback_concurrent_keeps_order(tmp_path, monkeypatch):
+    manifest = {
+        "manifestType": "minecraftModpack",
+        "name": "concurrent",
+        "minecraft": {"version": "1.20.1", "modLoaders": []},
+        "files": [
+            {"projectID": 1, "fileID": 11},
+            {"projectID": 2, "fileID": 22},
+            {"projectID": 3, "fileID": 33},
+        ],
+    }
+    archive = _zip(
+        tmp_path / "concurrent.zip",
+        {"manifest.json": json.dumps(manifest).encode()},
+    )
+    layout = GameLayout(tmp_path / ".minecraft")
+    monkeypatch.setattr(modpack, "_install_loader", lambda *a, **k: False)
+    monkeypatch.setattr(modpack.install_vanilla, "install_version", _fake_vanilla_install)
+    barrier = threading.Barrier(3, timeout=5)
+
+    def fake_curse_file(project, file, key):
+        barrier.wait()
+        if project == 1:
+            time_module.sleep(0.05)
+        return (f"m{project}.jar", [f"https://cdn/{project}.jar"])
+
+    monkeypatch.setattr(modpack, "_curse_file", fake_curse_file)
+    fetcher = RecordingFetcher()
+    info = modpack.detect(archive)
+    report = modpack.install_modpack(
+        layout,
+        archive,
+        instance_name="concurrent",
+        info=info,
+        fetcher=fetcher,
+    )
+    assert report.ok
+    assert [job.label for job in fetcher.jobs] == [
+        "mods/m1.jar",
+        "mods/m2.jar",
+        "mods/m3.jar",
+    ]
+
+
+def test_curse_single_fallback_propagates_cancel(tmp_path, monkeypatch):
+    manifest = {
+        "manifestType": "minecraftModpack",
+        "name": "cancel-fallback",
+        "minecraft": {"version": "1.20.1", "modLoaders": []},
+        "files": [
+            {"projectID": 1, "fileID": 11},
+            {"projectID": 2, "fileID": 22},
+        ],
+    }
+    archive = _zip(
+        tmp_path / "cancel-fallback.zip",
+        {"manifest.json": json.dumps(manifest).encode()},
+    )
+    layout = GameLayout(tmp_path / ".minecraft")
+    monkeypatch.setattr(modpack, "_install_loader", lambda *a, **k: False)
+    monkeypatch.setattr(modpack.install_vanilla, "install_version", _fake_vanilla_install)
+    token = CancelToken()
+
+    def fake_curse_file(project, file, key):
+        token.cancel()
+        return (f"m{project}.jar", [f"https://cdn/{project}.jar"])
+
+    monkeypatch.setattr(modpack, "_curse_file", fake_curse_file)
+    info = modpack.detect(archive)
+    with pytest.raises(Cancelled):
+        modpack.install_modpack(
+            layout,
+            archive,
+            instance_name="cancel-fallback",
+            info=info,
+            fetcher=RecordingFetcher(),
+            cancel=token,
+        )

@@ -17,7 +17,7 @@ from typing import Callable, Iterable, TextIO
 
 from gelauncher import LAUNCHER_NAME, __version__
 
-from . import inherit, libraries
+from . import inherit, libraries, net
 from .command import (
     Account,
     CommandError,
@@ -57,6 +57,27 @@ class LaunchOptions:
     force_natives: bool = False
     #: 只做检查、不产生任何副作用（不建目录、不解压 natives）
     dry_run: bool = False
+    #: 是否把当前生效的 HTTP(S) 系统/环境代理转成 JVM 参数
+    use_system_proxy: bool = True
+
+
+_PROXY_JVM_PREFIXES = (
+    "-dhttp.proxyhost=",
+    "-dhttps.proxyhost=",
+    "-dsocksproxyhost=",
+    "-djava.net.usesystemproxies=",
+)
+
+
+def _has_proxy_jvm_args(*groups: Iterable[str]) -> bool:
+    for group in groups:
+        for argument in group:
+            lowered = str(argument).strip().lower()
+            if lowered == "-djava.net.usesystemproxies":
+                return True
+            if lowered.startswith(_PROXY_JVM_PREFIXES):
+                return True
+    return False
 
 
 def redact_command(command: str) -> str:
@@ -384,6 +405,10 @@ def prepare(options: LaunchOptions) -> LaunchPlan:
         command.append(f"-Xms{options.min_memory_mb}M")
     # 中文路径 / 中文日志不乱码（方案 §7）
     command.extend(["-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"])
+    if options.use_system_proxy and not _has_proxy_jvm_args(jvm_args, options.extra_jvm_args):
+        proxy_args, proxy_warnings = net.jvm_proxy_arguments()
+        command.extend(proxy_args)
+        warnings.extend(proxy_warnings)
     command.extend(jvm_args)
     if log_config is not None and version.logging is not None:
         command.append(

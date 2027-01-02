@@ -224,6 +224,8 @@ def _launch_account(args: argparse.Namespace, config: Config):
 
 
 def cmd_repair(args: argparse.Namespace, config: Config) -> int:
+    import os
+
     from .core.repair import RepairError, repair_instance
 
     layout = _make_layout(args, config)
@@ -231,16 +233,28 @@ def cmd_repair(args: argparse.Namespace, config: Config) -> int:
     print(f"检查实例「{args.version}」缺什么…")
     try:
         report = repair_instance(
-            layout, args.version, fetcher=fetcher, progress=_print_progress
+            layout,
+            args.version,
+            fetcher=fetcher,
+            progress=_print_progress,
+            curse_api_key=config.curse_api_key
+            or os.environ.get("GE_CURSE_API_KEY", ""),
         )
     except RepairError as exc:
         print(f"没得补：{exc}", file=sys.stderr)
         return 1
 
+    for note in report.notes:
+        print(f"提示：{note}")
     if report.downloads.failures:
         print(f"还有 {len(report.downloads.failures)} 个文件没补上：", file=sys.stderr)
         for name, reason in report.downloads.failures[:10]:
             print(f"  - {name}：{reason}", file=sys.stderr)
+    if report.unresolved:
+        print(f"还有 {len(report.unresolved)} 个整合包文件未能解析：", file=sys.stderr)
+        for item in report.unresolved[:20]:
+            print(f"  - {item}", file=sys.stderr)
+    if not report.ok:
         return 1
     print(
         f"补全完成：下载 {report.downloads.downloaded} 个 / 已存在 {report.downloads.skipped} 个，"
@@ -332,14 +346,27 @@ def cmd_verify(args: argparse.Namespace, config: Config) -> int:
 
 def _fetcher(args: argparse.Namespace, config: Config) -> Fetcher:
     """命令行没显式指定 --source 时，跟随设置里的下载源。"""
-    from .core.net import MIRROR_FIRST_SOURCES, Fetcher, sources_for
+    from .core.net import MIRROR_FIRST_SOURCES, Fetcher, set_proxy_mode, sources_for
 
+    set_proxy_mode(config.download_proxy)
     mode = getattr(args, "source", None) or config.download_source
     if mode == "mirror-first":
         sources = MIRROR_FIRST_SOURCES
     else:
         sources = sources_for(mode)
-    return Fetcher(sources=sources, threads=args.threads)
+    from .core.net import MAX_DOWNLOAD_THREADS, MIN_DOWNLOAD_THREADS
+
+    raw_threads = getattr(args, "threads", None)
+    if raw_threads is None:
+        threads = config.download_threads
+    else:
+        threads = max(MIN_DOWNLOAD_THREADS, min(MAX_DOWNLOAD_THREADS, int(raw_threads)))
+    return Fetcher(
+        sources=sources,
+        threads=threads,
+        split_download=config.download_split,
+        proxy_mode=config.download_proxy,
+    )
 
 
 def cmd_available(args: argparse.Namespace, config: Config) -> int:
@@ -420,7 +447,11 @@ def cmd_import_modpack(args: argparse.Namespace, config: Config) -> int:
             game_version=args.version,
             curse_api_key=modpack.effective_curse_api_key(config.curse_api_key),
             fetcher=fetcher,
-            progress=lambda stage, message: print(f"  [{stage}] {message}", flush=True),
+            progress=lambda stage, message: (
+                None
+                if stage == "files_status"
+                else print(f"  [{stage}] {message}", flush=True)
+            ),
             java=java,
         )
     except InstanceExistsError as exc:
@@ -769,7 +800,7 @@ def build_parser() -> argparse.ArgumentParser:
     repair = sub.add_parser("repair", help="补全实例缺的文件（库 / assets / jar / 日志配置）")
     _add_common(repair)
     repair.add_argument("--version-id", dest="version", required=True, help="实例名")
-    repair.add_argument("--threads", type=int, default=8)
+    repair.add_argument("--threads", type=int, default=None, help="并发下载数（默认跟随配置）")
     repair.set_defaults(func=cmd_repair)
 
     import_cmd = sub.add_parser(
@@ -779,7 +810,7 @@ def build_parser() -> argparse.ArgumentParser:
     import_cmd.add_argument("--file", type=Path, required=True, help="整合包文件")
     import_cmd.add_argument("--instance-name", dest="instance_name", help="实例名，默认用整合包名字")
     import_cmd.add_argument("--version", help="游戏版本（包里识别不出来时手动指定，例如 1.20.1）")
-    import_cmd.add_argument("--threads", type=int, default=8)
+    import_cmd.add_argument("--threads", type=int, default=None, help="并发下载数（默认跟随配置）")
     import_cmd.set_defaults(func=cmd_import_modpack)
 
     install = sub.add_parser("install", help="安装一个原版版本（库 / assets / 客户端 jar）")
@@ -797,7 +828,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="下载源；不传就跟随设置里的「下载源」（auto=官方优先+自动切换+并行赛跑）",
     )
-    install.add_argument("--threads", type=int, default=8, help="并发下载数，默认 8")
+    install.add_argument("--threads", type=int, default=None, help="并发下载数（默认跟随配置）")
     install.set_defaults(func=cmd_install)
 
     available = sub.add_parser("available", help="列出官方有哪些版本可装")
@@ -805,7 +836,7 @@ def build_parser() -> argparse.ArgumentParser:
     available.add_argument("--type", choices=["release", "snapshot", "all"], default="release")
     available.add_argument("--limit", type=int, default=25)
     available.add_argument("--source", choices=["auto", "official", "mirror", "mirror-first"], default=None)
-    available.add_argument("--threads", type=int, default=4)
+    available.add_argument("--threads", type=int, default=None, help="并发下载数（默认跟随配置）")
     available.set_defaults(func=cmd_available)
 
     loader = sub.add_parser("install-loader", help="装 Fabric / Forge / NeoForge（默认装进现有版本）")
@@ -829,7 +860,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "official", "mirror", "mirror-first"],
         default=None,
     )
-    loader.add_argument("--threads", type=int, default=4)
+    loader.add_argument("--threads", type=int, default=None, help="并发下载数（默认跟随配置）")
     loader.set_defaults(func=cmd_install_loader)
 
     remove_loader = sub.add_parser("remove-loader", help="卸载装进现有版本的加载器（还原原版）")
@@ -874,6 +905,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     config = Config.load()
+    from .core.net import set_proxy_mode
+
+    set_proxy_mode(config.download_proxy)
     if args.command == "config":
         return args.func(args, config)
     try:
