@@ -208,17 +208,23 @@ def java_major_compatible(required_major: int | None, actual_major: int) -> bool
 
 
 def evaluate_java_compatibility(version, actual_major: int) -> str:
-    """三级兼容判定：ok / soft_warn / incompatible。"""
+    """三级兼容判定：ok / soft_warn / incompatible。
+
+    - ok：与版本要求大版本精确匹配（或版本未标注要求）
+    - soft_warn：高于官方推荐但允许直接放行（1.13–1.16.5 纯原版用 Java 9+，
+      或要求 Java > 8 的版本选用更高主版本，如 1.20 用 Java 21/25）
+    - incompatible：低于最低要求，或严格要求 Java 8 的版本/模组加载器用 Java 9+
+    """
     required = version.required_java_version()
     if required is None:
         return "ok"
-    if java_major_compatible(required, actual_major):
+    if actual_major == required:
         return "ok"
-    if (
-        required <= 8
-        and actual_major > 8
-        and version.allows_newer_java_soft()
-    ):
+    if required <= 8:
+        if actual_major > 8 and version.allows_newer_java_soft():
+            return "soft_warn"
+        return "incompatible"
+    if actual_major > required:
         return "soft_warn"
     return "incompatible"
 

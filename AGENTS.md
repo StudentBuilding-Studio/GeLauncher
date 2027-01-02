@@ -86,7 +86,8 @@ GeLauncher 追求**干净、克制、有桌面原生质感**的界面，**坚决
 ### 3.4 老版本与 Java 选择
 - 凡涉及判断实例所需 Java 版本，**一律调用 `version.required_java_version()`、`java_major_compatible()` 与三级兼容判定 `evaluate_java_compatibility()`**（`ok` / `soft_warn` / `incompatible`），禁止直接读可能为 `None` 的 `version.java_version` 或手写 `major >= required`：
   - 1.12.2 及以下、`LaunchWrapper`、以及 1.13–1.16.5 Forge/Fabric 仍严格约束 Java 8；
-  - 1.13–1.16.5 纯原版（`VersionJson.allows_newer_java_soft()`）默认自动推荐 Java 8，但在用户手动指定更高版本 Java 时判为 `soft_warn` 温和提示并直接放行。
+  - 1.13–1.16.5 纯原版（`VersionJson.allows_newer_java_soft()`）默认自动推荐 Java 8，但在用户手动指定更高版本 Java 时判为 `soft_warn` 温和提示并直接放行；
+  - 要求 Java > 8 的版本（如 1.17–1.20.4 推荐 Java 17、1.20.5–1.21.x 推荐 Java 21）在用户手动指定更高主版本（如 Java 21/25）时同样判为 `soft_warn`（灰字注明官方推荐版本，点击启动直接静默放行）。
 - **启动前 Java 检查遵循缓存优先**：先查启动时静默扫好的本地 Java 列表，仅当列表无兼容版本时才重扫一次；手动指定不兼容 Java 但本机已有兼容版本时，提示一键改用本机 Java 或仍强行启动，绝不诱导重复下载 Temurin JDK。
 - 全局设置页与实例设置页的「自动」Java 选项统一引用 `pages.AUTO_JAVA_LABEL`（`"自动"`），禁止两处各写一份文案。
 

@@ -201,8 +201,13 @@ def test_allows_newer_java_soft_and_evaluate():
     assert evaluate_java_compatibility(launchwrapper, 21) == "incompatible"
 
     v1204 = _version("1.20.4", java_version=17)
-    assert evaluate_java_compatibility(v1204, 21) == "ok"
+    assert evaluate_java_compatibility(v1204, 17) == "ok"
+    assert evaluate_java_compatibility(v1204, 21) == "soft_warn"
+    assert evaluate_java_compatibility(v1204, 25) == "soft_warn"
+    assert evaluate_java_compatibility(v1204, 8) == "incompatible"
     v1214 = _version("1.21.4", java_version=21)
+    assert evaluate_java_compatibility(v1214, 21) == "ok"
+    assert evaluate_java_compatibility(v1214, 25) == "soft_warn"
     assert evaluate_java_compatibility(v1214, 17) == "incompatible"
 
 
